@@ -18,7 +18,7 @@ import streamlit as st
 from geopy.geocoders import Nominatim
 from supabase import create_client, Client
 
-from agent import run_agent
+from agent import run_agent, AGENT_REGISTRY, ITINERARY_AGENTS
 
 # ── PAGE CONFIG ──
 st.set_page_config(page_title="Safarnama – AI Travel Planner", page_icon="🧳", layout="wide")
@@ -30,7 +30,8 @@ supabase_client: Client = create_client(st.secrets["SUPABASE_URL"], st.secrets["
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
-html, body, [class*="st-"] { font-family: 'Inter', sans-serif; }
+html, body { font-family: 'Inter', sans-serif; }
+div, p, h1, h2, h3, h4, h5, h6, label, button, input, textarea, select { font-family: 'Inter', sans-serif; }
 section[data-testid="stSidebar"] { background: linear-gradient(160deg, #0f0c29, #302b63, #24243e); }
 section[data-testid="stSidebar"] .stMarkdown h1,
 section[data-testid="stSidebar"] .stMarkdown h2,
@@ -76,6 +77,7 @@ for key, default in [
     ("active_convo_id", None), ("messages", []),
     ("itinerary", None), ("preferences", []),
     ("conversations_list", []),
+    ("agent_override", ""),     # set when user clicks an agent pill
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -499,8 +501,39 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-# Chat input
-if user_input := st.chat_input("Where would you like to go? ✈️"):
+# ── Agent Picker (@ menu) ──────────────────────────────────────
+with st.container():
+    st.markdown(
+        "<p style='color:#888;font-size:0.78rem;margin-bottom:4px;'>" 
+        "🤖 <b>Invoke an agent</b> — click to activate, then send your message</p>",
+        unsafe_allow_html=True,
+    )
+    agent_cols = st.columns(len(AGENT_REGISTRY) + 1)
+    for i, (key, meta) in enumerate(AGENT_REGISTRY.items()):
+        is_active = st.session_state.agent_override == key
+        label = f"{meta['icon']} @{key}" + (" ✓" if is_active else "")
+        if agent_cols[i].button(label, key=f"agentbtn_{key}", use_container_width=True,
+                                help=meta["desc"], type="primary" if is_active else "secondary"):
+            st.session_state.agent_override = "" if is_active else key
+            st.rerun()
+    if st.session_state.agent_override:
+        if agent_cols[-1].button("✕ Clear", key="clear_agent", use_container_width=True):
+            st.session_state.agent_override = ""
+            st.rerun()
+
+# ── Chat input ────────────────────────────────────────────────
+if user_input := st.chat_input("Where would you like to go? ✈️  (or type @agentname)"):
+
+    # Detect @mention at the start of message (overrides button selection)
+    forced_agent = st.session_state.agent_override
+    stripped = user_input.strip()
+    if stripped.startswith("@"):
+        parts = stripped.split(None, 1)
+        mention = parts[0][1:].lower()  # strip the @
+        if mention in AGENT_REGISTRY:
+            forced_agent = mention
+            user_input = parts[1] if len(parts) > 1 else stripped  # remove @tag from message
+
     # Create conversation if needed
     convo_id = st.session_state.active_convo_id
     if not convo_id:
@@ -508,21 +541,35 @@ if user_input := st.chat_input("Where would you like to go? ✈️"):
         convo_id = db_create_conversation(username, title)
         st.session_state.active_convo_id = convo_id
 
-    # Save & show user message
-    st.session_state.messages.append({"role": "user", "content": user_input})
-    db_save_message(convo_id, "user", user_input)
+    # Show which agent is responding
+    agent_label = ""
+    if forced_agent and forced_agent in AGENT_REGISTRY:
+        meta = AGENT_REGISTRY[forced_agent]
+        agent_label = f"{meta['icon']} **@{forced_agent}** · {meta['desc']}\n\n"
+
+    # Save & show user message (show @tag if used)
+    display_input = f"`@{forced_agent}` {user_input}" if forced_agent else user_input
+    st.session_state.messages.append({"role": "user", "content": display_input})
+    db_save_message(convo_id, "user", display_input)
     with st.chat_message("user"):
-        st.markdown(user_input)
+        st.markdown(display_input)
 
     # Run agent
     with st.chat_message("assistant"):
-        with st.spinner("🧠 Thinking…"):
-            result = run_agent(user_input, st.session_state.preferences, st.session_state.itinerary)
+        spinner_label = f"🤖 {AGENT_REGISTRY[forced_agent]['label']} agent thinking…" if forced_agent and forced_agent in AGENT_REGISTRY else "🧠 Thinking…"
+        with st.spinner(spinner_label):
+            result = run_agent(
+                user_input,
+                st.session_state.preferences,
+                st.session_state.itinerary,
+                forced_agent=forced_agent,
+            )
 
-        intent = result["intent"]
+        active_agent = result.get("active_agent", "")
         reply = result["chat_reply"]
+        full_reply = agent_label + reply
 
-        # Update preferences
+        # Update preferences silently
         new_prefs = result.get("new_preferences", [])
         if new_prefs:
             existing = set(p.lower() for p in st.session_state.preferences)
@@ -532,32 +579,22 @@ if user_input := st.chat_input("Where would you like to go? ✈️"):
                     existing.add(p.lower())
                     db_save_preference(username, p)
 
-        # Handle itinerary
-        if intent == "plan":
+        # Only update itinerary/map if an itinerary agent ran
+        if active_agent in ITINERARY_AGENTS:
             itinerary = result.get("itinerary_result")
             if itinerary and "itinerary" in itinerary:
                 db_save_itinerary(convo_id, itinerary)
                 st.session_state.itinerary = itinerary
-                st.markdown(reply)
-            else:
-                st.warning(reply)
-        elif intent == "modify":
-            itinerary = result.get("itinerary_result")
-            if result.get("error") == "no_existing_itinerary":
-                st.info(reply)
-            elif itinerary and "itinerary" in itinerary:
-                db_save_itinerary(convo_id, itinerary)
-                st.session_state.itinerary = itinerary
-                st.markdown(reply)
-            else:
-                st.warning(reply)
-        else:
-            st.markdown(reply)
+
+        st.markdown(full_reply)
+
+    # Clear agent override after use
+    st.session_state.agent_override = ""
 
     # Save assistant message
-    st.session_state.messages.append({"role": "assistant", "content": reply})
-    db_save_message(convo_id, "assistant", reply)
+    st.session_state.messages.append({"role": "assistant", "content": full_reply})
+    db_save_message(convo_id, "assistant", full_reply)
     db_update_conversation(convo_id)
 
-    if intent in ("plan", "modify"):
+    if active_agent in ITINERARY_AGENTS:
         st.rerun()

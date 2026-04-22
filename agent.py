@@ -1,12 +1,8 @@
 """
-Safarnama – LangGraph Agent
-A StateGraph-based travel planning agent with 4 nodes:
-  1. intent_classifier  — classifies user intent (plan / modify / chat)
-  2. preference_extractor — silently extracts travel preferences
-  3. itinerary_node      — generates or replans an itinerary
-  4. responder           — produces a conversational reply or confirmation
+Safarnama – Multi-Agent LangGraph System
+Supervisor + 6 specialist agents:
+  supervisor, planner, modifier, budget, foodie, hotels, tips, chat
 """
-
 import json
 import re
 from typing import List, Optional, TypedDict
@@ -17,24 +13,40 @@ from langgraph.graph import END, StateGraph
 
 
 # ──────────────────────────────────────────────────────────────
-# AGENT STATE
+# STATE
 # ──────────────────────────────────────────────────────────────
 class AgentState(TypedDict):
     user_message: str
-    intent: str                          # "plan", "modify", or "chat"
-    preferences: List[str]               # accumulated preferences from session
-    existing_itinerary: Optional[dict]   # current itinerary (if any)
-    new_preferences: List[str]           # preferences extracted this turn
-    itinerary_result: Optional[dict]     # generated / replanned itinerary
-    chat_reply: str                      # final text reply to user
+    forced_agent: str           # set from @ mention, bypasses supervisor
+    active_agent: str           # resolved agent
+    preferences: List[str]
+    existing_itinerary: Optional[dict]
+    new_preferences: List[str]
+    itinerary_result: Optional[dict]
+    chat_reply: str
     error: Optional[str]
+
+
+# ──────────────────────────────────────────────────────────────
+# AGENT REGISTRY  (imported by app.py for UI)
+# ──────────────────────────────────────────────────────────────
+AGENT_REGISTRY = {
+    "planner": {"icon": "🗺️", "label": "Planner", "desc": "Create a full multi-day trip itinerary"},
+    "modify":  {"icon": "✏️", "label": "Modify",  "desc": "Edit or update your current itinerary"},
+    "budget":  {"icon": "💰", "label": "Budget",  "desc": "Get a detailed cost breakdown for any trip"},
+    "foodie":  {"icon": "🍜", "label": "Foodie",  "desc": "Local cuisine, must-try dishes & restaurants"},
+    "hotels":  {"icon": "🏨", "label": "Hotels",  "desc": "Accommodation picks by style and budget"},
+    "tips":    {"icon": "💡", "label": "Tips",    "desc": "Visa, safety, weather & local customs"},
+}
+
+# Only these agents can write to the itinerary/map
+ITINERARY_AGENTS = {"planner", "modify"}
 
 
 # ──────────────────────────────────────────────────────────────
 # LLM FACTORY
 # ──────────────────────────────────────────────────────────────
 def _get_llm(temperature: float = 0.4) -> ChatGroq:
-    """Return a ChatGroq instance using Streamlit secrets."""
     return ChatGroq(
         model="llama-3.3-70b-versatile",
         api_key=st.secrets["GROQ_API_KEY"],
@@ -43,12 +55,10 @@ def _get_llm(temperature: float = 0.4) -> ChatGroq:
 
 
 # ──────────────────────────────────────────────────────────────
-# JSON PARSING UTILITY
+# JSON UTILITY
 # ──────────────────────────────────────────────────────────────
 def extract_json(text: str) -> dict | None:
-    """Robustly extract a JSON object from LLM output."""
-    text = re.sub(r"```(?:json)?\s*", "", text)
-    text = text.strip("`").strip()
+    text = re.sub(r"```(?:json)?\s*", "", text).strip("`").strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -62,263 +72,235 @@ def extract_json(text: str) -> dict | None:
     return None
 
 
-# ──────────────────────────────────────────────────────────────
-# SYSTEM PROMPTS (identical to originals)
-# ──────────────────────────────────────────────────────────────
-def _build_itinerary_system_prompt(preferences: list[str]) -> str:
-    pref_block = ""
-    if preferences:
-        pref_block = (
-            "\n\nThe traveller has the following known preferences – "
-            "incorporate them naturally into the plan:\n- "
-            + "\n- ".join(preferences)
-        )
-    return (
-        "You are Safarnama, an expert AI travel planner.\n"
-        "When asked to plan a trip, respond with ONLY a valid JSON object – "
-        "no extra text, no markdown fences, no explanation.\n\n"
-        "CRITICAL: You MUST provide accurate latitude and longitude for every "
-        "activity location. Use the REAL coordinates of each place. "
-        "For example, the Eiffel Tower is at lat 48.8584, lon 2.2945 (Paris, France), "
-        "NOT anywhere in the USA. Double-check that coordinates match the actual "
-        "geographic location of each landmark/place.\n\n"
-        "JSON schema:\n"
-        "{\n"
-        '  "itinerary": [\n'
-        "    {\n"
-        '      "day_number": 1,\n'
-        '      "title": "Day title",\n'
-        '      "activities": [\n'
-        "        {\n"
-        '          "time": "09:00 AM",\n'
-        '          "location_name": "Exact place name, City",\n'
-        '          "latitude": 48.8584,\n'
-        '          "longitude": 2.2945,\n'
-        '          "description": "Brief activity description",\n'
-        '          "cost_estimate": "$0 - $10"\n'
-        "        }\n"
-        "      ]\n"
-        "    }\n"
-        "  ]\n"
-        "}\n"
-        "Always include at least 3-4 activities per day."
-        + pref_block
-    )
-
-
-REPLAN_SYSTEM_PROMPT = (
-    "You are Safarnama, an expert AI travel planner.\n"
-    "You will be given an existing itinerary as JSON and a user request to modify it.\n"
-    "Apply ONLY the requested changes. Keep everything else identical.\n"
-    "CRITICAL: Every activity MUST include accurate 'latitude' and 'longitude' fields "
-    "with the REAL geographic coordinates of each place. Verify coordinates are correct "
-    "for the actual city/country of the destination.\n"
-    "Return ONLY the complete updated JSON (same schema) – no extra text, "
-    "no markdown fences."
-)
-
-PREFERENCE_SYSTEM_PROMPT = (
-    "You are a preference-extraction engine.\n"
-    "From the user message below, extract any travel-related preferences "
-    "(e.g., budget level, food preferences, activity interests, accommodation "
-    "style, travel pace, accessibility needs).\n"
-    'Return ONLY a JSON object: {"preferences": ["pref1", "pref2"]}\n'
-    'If no preferences are found, return: {"preferences": []}\n'
-    "No extra text."
-)
-
-CONVERSATIONAL_SYSTEM_PROMPT = (
-    "You are Safarnama, a friendly and knowledgeable AI travel assistant.\n"
-    "If the user's message is general conversation (greetings, questions about "
-    "travel, etc.) and NOT a request to plan or modify an itinerary, respond "
-    "naturally and helpfully. Keep responses concise and engaging."
-)
-
-
 # ══════════════════════════════════════════════════════════════
-# NODE 1: INTENT CLASSIFIER
+# NODE 1 – SUPERVISOR
 # ══════════════════════════════════════════════════════════════
-def intent_classifier_node(state: AgentState) -> dict:
-    """Classify user intent into 'plan', 'modify', or 'chat'."""
+def supervisor_node(state: AgentState) -> dict:
+    # If forced by @ mention, skip classification
+    if state.get("forced_agent"):
+        return {"active_agent": state["forced_agent"]}
+
     llm = _get_llm(temperature=0.0)
     has_itinerary = state["existing_itinerary"] is not None
-
     system = (
-        "Classify the user's intent into exactly one word:\n"
-        "- 'plan' if they want to create a NEW travel itinerary or plan a trip\n"
-        "- 'modify' if they want to CHANGE, update, swap, or adjust an "
-        "EXISTING itinerary\n"
-        "- 'chat' if it is general conversation, a greeting, or a question\n\n"
-        f"Does the user currently have an active itinerary? "
-        f"{'Yes' if has_itinerary else 'No'}\n\n"
-        "Reply with ONLY one word: plan, modify, or chat."
+        "You are a routing supervisor for a travel assistant. "
+        "Classify the user message into EXACTLY one of these agent names:\n"
+        "- 'planner' : user wants to CREATE a new travel itinerary or plan a trip\n"
+        "- 'modify'  : user wants to CHANGE an existing itinerary (only if they have one)\n"
+        "- 'budget'  : user asks about trip costs, expenses, or budget\n"
+        "- 'foodie'  : user asks about food, restaurants, or cuisine\n"
+        "- 'hotels'  : user asks about hotels or accommodation\n"
+        "- 'tips'    : user asks about visa, safety, weather, customs, or best time to visit\n"
+        "- 'chat'    : general conversation, greetings, or anything else\n\n"
+        f"User has an active itinerary: {'Yes' if has_itinerary else 'No'}\n\n"
+        "Reply with ONLY the agent name, nothing else."
     )
-
     response = llm.invoke([
         {"role": "system", "content": system},
         {"role": "user", "content": state["user_message"]},
     ])
-
-    word = response.content.strip().lower().strip(".")
-    if word in ("plan", "modify", "chat"):
-        return {"intent": word}
-
-    # Fallback heuristics
-    msg_lower = state["user_message"].lower()
-    if has_itinerary and any(
-        k in msg_lower for k in ["change", "swap", "replace", "update", "modify"]
-    ):
-        return {"intent": "modify"}
-    if any(k in msg_lower for k in ["plan", "trip", "itinerary", "travel to", "days in"]):
-        return {"intent": "plan"}
-    return {"intent": "chat"}
+    agent = response.content.strip().lower().strip(".")
+    if agent not in {*AGENT_REGISTRY, "chat"}:
+        agent = "chat"
+    return {"active_agent": agent}
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 2: PREFERENCE EXTRACTOR
+# NODE 2 – PREFERENCE EXTRACTOR
 # ══════════════════════════════════════════════════════════════
 def preference_extractor_node(state: AgentState) -> dict:
-    """Silently extract travel preferences from the user message."""
     llm = _get_llm(temperature=0.0)
+    system = (
+        "Extract travel preferences from the user message "
+        "(budget level, food, activities, accommodation style, pace, etc.).\n"
+        'Return ONLY: {"preferences": ["pref1"]} or {"preferences": []}'
+    )
     response = llm.invoke([
-        {"role": "system", "content": PREFERENCE_SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": state["user_message"]},
     ])
     data = extract_json(response.content)
-    if data and "preferences" in data:
-        new_prefs = [p for p in data["preferences"] if isinstance(p, str) and p.strip()]
-        return {"new_preferences": new_prefs}
-    return {"new_preferences": []}
+    prefs = [p for p in (data or {}).get("preferences", []) if isinstance(p, str) and p.strip()]
+    return {"new_preferences": prefs}
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 3: ITINERARY NODE
+# NODE 3 – PLANNER AGENT
 # ══════════════════════════════════════════════════════════════
-def itinerary_node(state: AgentState) -> dict:
-    """Generate a fresh itinerary or replan an existing one.
-    Skips processing if intent is 'chat'."""
-    intent = state["intent"]
+def _itinerary_system_prompt(preferences: list) -> str:
+    pref_block = ""
+    if preferences:
+        pref_block = "\n\nUser preferences – incorporate naturally:\n- " + "\n- ".join(preferences)
+    return (
+        "You are Safarnama, an expert AI travel planner.\n"
+        "Respond with ONLY a valid JSON object – no extra text, no markdown fences.\n\n"
+        "CRITICAL: Provide accurate latitude and longitude for every location. "
+        "Use REAL coordinates (e.g. Eiffel Tower: lat 48.8584, lon 2.2945).\n\n"
+        'Schema: {"itinerary": [{"day_number": 1, "title": "...", "activities": ['
+        '{"time": "09:00 AM", "location_name": "Place, City", '
+        '"latitude": 0.0, "longitude": 0.0, '
+        '"description": "...", "cost_estimate": "$0–$10"}]}]}'
+        + pref_block
+    )
 
-    # Skip for chat intent — nothing to generate
-    if intent == "chat":
-        return {"itinerary_result": None}
 
-    # Merge accumulated + newly extracted preferences
-    all_preferences = list(state["preferences"])
-    existing_set = {p.lower() for p in all_preferences}
+def planner_node(state: AgentState) -> dict:
+    all_prefs = list(state["preferences"])
+    seen = {p.lower() for p in all_prefs}
     for p in state.get("new_preferences", []):
-        if p.lower() not in existing_set:
-            all_preferences.append(p)
-            existing_set.add(p.lower())
-
-    if intent == "plan":
-        llm = _get_llm(temperature=0.5)
-        system = _build_itinerary_system_prompt(all_preferences)
-        response = llm.invoke([
-            {"role": "system", "content": system},
-            {"role": "user", "content": state["user_message"]},
-        ])
-        result = extract_json(response.content)
-        return {"itinerary_result": result}
-
-    elif intent == "modify":
-        if state["existing_itinerary"] is None:
-            return {"itinerary_result": None, "error": "no_existing_itinerary"}
-
-        llm = _get_llm(temperature=0.3)
-        pref_note = ""
-        if all_preferences:
-            pref_note = "\n\nPreferences: " + ", ".join(all_preferences)
-        user_message = (
-            f"Current itinerary:\n{json.dumps(state['existing_itinerary'], indent=2)}\n\n"
-            f"Requested change: {state['user_message']}" + pref_note
-        )
-        response = llm.invoke([
-            {"role": "system", "content": REPLAN_SYSTEM_PROMPT},
-            {"role": "user", "content": user_message},
-        ])
-        result = extract_json(response.content)
-        return {"itinerary_result": result}
-
-    return {"itinerary_result": None}
+        if p.lower() not in seen:
+            all_prefs.append(p)
+            seen.add(p.lower())
+    llm = _get_llm(temperature=0.5)
+    response = llm.invoke([
+        {"role": "system", "content": _itinerary_system_prompt(all_prefs)},
+        {"role": "user", "content": state["user_message"]},
+    ])
+    result = extract_json(response.content)
+    if result and "itinerary" in result:
+        return {
+            "itinerary_result": result,
+            "chat_reply": (
+                "Here's your personalised itinerary! 🎒 "
+                "Check the **Itinerary** and **Map** tabs above. "
+                "Feel free to ask me to tweak anything."
+            ),
+        }
+    return {
+        "itinerary_result": None,
+        "chat_reply": "I couldn't generate an itinerary. Could you rephrase with a destination and number of days?",
+    }
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 4: RESPONDER
+# NODE 4 – MODIFIER AGENT
 # ══════════════════════════════════════════════════════════════
-def responder_node(state: AgentState) -> dict:
-    """Produce a final text reply for the user."""
-    intent = state["intent"]
-
-    if intent == "chat":
-        # Conversational reply via LLM
-        llm = _get_llm(temperature=0.6)
-        messages = [{"role": "system", "content": CONVERSATIONAL_SYSTEM_PROMPT}]
-        messages.append({"role": "user", "content": state["user_message"]})
-        reply = llm.invoke(messages).content
-        return {"chat_reply": reply}
-
-    if intent == "plan":
-        if state.get("itinerary_result") and "itinerary" in state["itinerary_result"]:
-            return {
-                "chat_reply": (
-                    "Here's your personalised itinerary! 🎒 "
-                    "Check the **Itinerary** and **Map** tabs above. "
-                    "Feel free to ask me to tweak anything."
-                )
-            }
-        else:
-            return {
-                "chat_reply": (
-                    "I'm sorry, I couldn't generate a proper itinerary. "
-                    "Could you rephrase your request with the destination "
-                    "and number of days?"
-                )
-            }
-
-    if intent == "modify":
-        if state.get("error") == "no_existing_itinerary":
-            return {
-                "chat_reply": (
-                    "I don't have an active itinerary to modify yet. "
-                    "Tell me where you'd like to go and I'll plan one!"
-                )
-            }
-        if state.get("itinerary_result") and "itinerary" in state["itinerary_result"]:
-            return {
-                "chat_reply": (
-                    "Done! I've updated your itinerary. ✏️ "
-                    "Check the tabs above. You can always hit "
-                    "**Undo** in the sidebar."
-                )
-            }
-        else:
-            return {
-                "chat_reply": (
-                    "I had trouble updating the itinerary. "
-                    "Could you try rephrasing your modification?"
-                )
-            }
-
-    return {"chat_reply": "I'm not sure how to help with that. Could you rephrase?"}
+def modifier_node(state: AgentState) -> dict:
+    if not state["existing_itinerary"]:
+        return {
+            "itinerary_result": None,
+            "chat_reply": "I don't have an active itinerary to modify yet. Use **@planner** to create one first!",
+        }
+    all_prefs = list(state["preferences"])
+    seen = {p.lower() for p in all_prefs}
+    for p in state.get("new_preferences", []):
+        if p.lower() not in seen:
+            all_prefs.append(p)
+    pref_note = ("\n\nPreferences: " + ", ".join(all_prefs)) if all_prefs else ""
+    user_msg = (
+        f"Current itinerary:\n{json.dumps(state['existing_itinerary'], indent=2)}\n\n"
+        f"Requested change: {state['user_message']}{pref_note}"
+    )
+    system = (
+        "You are Safarnama, an expert travel planner.\n"
+        "Apply ONLY the requested changes to the itinerary. Keep everything else identical.\n"
+        "CRITICAL: Every activity MUST include accurate 'latitude' and 'longitude'.\n"
+        "Return ONLY the complete updated JSON (same schema) – no extra text, no markdown fences."
+    )
+    llm = _get_llm(temperature=0.3)
+    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": user_msg}])
+    result = extract_json(response.content)
+    if result and "itinerary" in result:
+        return {
+            "itinerary_result": result,
+            "chat_reply": "Done! ✏️ Your itinerary has been updated. Check the tabs above. You can undo from the sidebar.",
+        }
+    return {
+        "itinerary_result": None,
+        "chat_reply": "I had trouble updating the itinerary. Could you rephrase your modification?",
+    }
 
 
 # ══════════════════════════════════════════════════════════════
-# ROUTING FUNCTION
+# NODE 5 – BUDGET AGENT
 # ══════════════════════════════════════════════════════════════
-def route_after_intent(state: AgentState) -> str:
-    """Route after intent classification."""
-    if state["intent"] in ("plan", "modify"):
-        return "needs_itinerary"
-    return "chat_only"
+def budget_node(state: AgentState) -> dict:
+    system = (
+        "You are Safarnama's Budget Expert. Provide a detailed trip cost breakdown.\n"
+        "Use markdown with sections: ✈️ Flights, 🏨 Accommodation, 🍽️ Food, 🎫 Activities, 🚌 Transport.\n"
+        "Give realistic price ranges in USD. End with a total estimated budget range.\n"
+        "Be specific to the destination and trip duration mentioned."
+    )
+    msg = state["user_message"]
+    if state["existing_itinerary"]:
+        days = len(state["existing_itinerary"].get("itinerary", []))
+        msg += f"\n\n(Context: the user has a {days}-day itinerary planned)"
+    llm = _get_llm(temperature=0.4)
+    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": msg}])
+    return {"chat_reply": response.content}
 
 
-def route_after_itinerary(state: AgentState) -> str:
-    """Route after itinerary node — always goes to responder,
-    but this conditional edge satisfies the LangGraph requirement."""
-    if state["intent"] == "chat":
-        return "skip"
-    return "proceed"
+# ══════════════════════════════════════════════════════════════
+# NODE 6 – FOODIE AGENT
+# ══════════════════════════════════════════════════════════════
+def foodie_node(state: AgentState) -> dict:
+    system = (
+        "You are Safarnama's Food & Dining Expert. Give vivid, specific recommendations.\n"
+        "Include: must-try local dishes, iconic restaurants, street food, markets, "
+        "vegetarian/vegan options, and price ranges.\n"
+        "Use emojis and markdown to make it visually engaging."
+    )
+    llm = _get_llm(temperature=0.6)
+    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
+
+
+# ══════════════════════════════════════════════════════════════
+# NODE 7 – HOTELS AGENT
+# ══════════════════════════════════════════════════════════════
+def hotels_node(state: AgentState) -> dict:
+    system = (
+        "You are Safarnama's Accommodation Expert. Recommend hotels and stays.\n"
+        "Organise by budget tier: 💎 Luxury, 🏨 Mid-range, 🎒 Budget/Hostels.\n"
+        "Include neighbourhood tips and approximate nightly rates in USD.\n"
+        "Mention Airbnb/homestay options if relevant. Use markdown formatting."
+    )
+    llm = _get_llm(temperature=0.4)
+    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
+
+
+# ══════════════════════════════════════════════════════════════
+# NODE 8 – TIPS AGENT
+# ══════════════════════════════════════════════════════════════
+def tips_node(state: AgentState) -> dict:
+    system = (
+        "You are Safarnama's Local Expert. Provide practical travel tips.\n"
+        "Cover: 🛂 Visa, 🌦️ Best time to visit, 🔒 Safety, 🤝 Local customs, "
+        "💊 Health, 📱 Useful apps & SIM cards, 💱 Currency & payments.\n"
+        "Be honest about challenges. Use markdown with clear sections."
+    )
+    llm = _get_llm(temperature=0.4)
+    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
+
+
+# ══════════════════════════════════════════════════════════════
+# NODE 9 – CHAT AGENT
+# ══════════════════════════════════════════════════════════════
+def chat_node(state: AgentState) -> dict:
+    system = (
+        "You are Safarnama, a friendly AI travel assistant. "
+        "Respond naturally and helpfully to general travel questions and conversation. "
+        "Keep responses concise and engaging."
+    )
+    llm = _get_llm(temperature=0.6)
+    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
+
+
+# ══════════════════════════════════════════════════════════════
+# ROUTING FUNCTIONS
+# ══════════════════════════════════════════════════════════════
+def route_after_supervisor(state: AgentState) -> str:
+    agent = state["active_agent"]
+    if agent in ITINERARY_AGENTS:
+        return "needs_prefs"
+    return agent  # budget, foodie, hotels, tips, chat
+
+
+def route_after_prefs(state: AgentState) -> str:
+    return state["active_agent"]  # "planner" or "modify"
 
 
 # ══════════════════════════════════════════════════════════════
@@ -326,42 +308,35 @@ def route_after_itinerary(state: AgentState) -> str:
 # ══════════════════════════════════════════════════════════════
 graph = StateGraph(AgentState)
 
-# Add nodes
-graph.add_node("intent_classifier", intent_classifier_node)
+graph.add_node("supervisor", supervisor_node)
 graph.add_node("preference_extractor", preference_extractor_node)
-graph.add_node("itinerary_node", itinerary_node)
-graph.add_node("responder", responder_node)
+graph.add_node("planner", planner_node)
+graph.add_node("modifier", modifier_node)
+graph.add_node("budget", budget_node)
+graph.add_node("foodie", foodie_node)
+graph.add_node("hotels", hotels_node)
+graph.add_node("tips", tips_node)
+graph.add_node("chat", chat_node)
 
-# Set entry point
-graph.set_entry_point("intent_classifier")
+graph.set_entry_point("supervisor")
 
-# Conditional routing after intent classification
-graph.add_conditional_edges(
-    "intent_classifier",
-    route_after_intent,
-    {
-        "needs_itinerary": "preference_extractor",
-        "chat_only": "preference_extractor",
-    },
-)
+graph.add_conditional_edges("supervisor", route_after_supervisor, {
+    "needs_prefs": "preference_extractor",
+    "budget": "budget",
+    "foodie": "foodie",
+    "hotels": "hotels",
+    "tips": "tips",
+    "chat": "chat",
+})
 
-# preference_extractor → itinerary_node (always)
-graph.add_edge("preference_extractor", "itinerary_node")
+graph.add_conditional_edges("preference_extractor", route_after_prefs, {
+    "planner": "planner",
+    "modify": "modifier",
+})
 
-# Conditional routing after itinerary_node
-graph.add_conditional_edges(
-    "itinerary_node",
-    route_after_itinerary,
-    {
-        "skip": "responder",
-        "proceed": "responder",
-    },
-)
+for node_name in ["planner", "modifier", "budget", "foodie", "hotels", "tips", "chat"]:
+    graph.add_edge(node_name, END)
 
-# responder → END
-graph.add_edge("responder", END)
-
-# Compile the graph
 travel_agent = graph.compile()
 
 
@@ -372,11 +347,13 @@ def run_agent(
     user_message: str,
     preferences: list,
     existing_itinerary: dict | None,
+    forced_agent: str = "",
 ) -> AgentState:
-    """Execute the travel agent graph and return final state."""
+    """Run the travel agent graph. Pass forced_agent to bypass the supervisor."""
     initial_state: AgentState = {
         "user_message": user_message,
-        "intent": "",
+        "forced_agent": forced_agent,
+        "active_agent": "",
         "preferences": preferences,
         "existing_itinerary": existing_itinerary,
         "new_preferences": [],
