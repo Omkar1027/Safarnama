@@ -3,20 +3,22 @@ Safarnama – AI-Powered Travel Planner
 A single-page Streamlit app powered by Groq (llama-3.3-70b-versatile).
 Features: signup/login auth, conversational itinerary generation,
 silent preference learning, smart replanning, undo history, interactive map.
+
+Core LLM reasoning runs through a LangGraph StateGraph (see agent.py).
 """
 
 import copy
 import hashlib
 import json
-import re
 import secrets as py_secrets
 import time
 
 import folium
 import streamlit as st
 from geopy.geocoders import Nominatim
-from langchain_groq import ChatGroq
-from streamlit.components.v1 import html as st_html
+
+
+from agent import run_agent
 
 # ──────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -227,187 +229,6 @@ if not st.session_state.authenticated:
 ud = get_user_data()  # shorthand for the current user's data bucket
 
 # ──────────────────────────────────────────────────────────────
-# LLM CLIENT SETUP
-# ──────────────────────────────────────────────────────────────
-GROQ_API_KEY = st.secrets["GROQ_API_KEY"]
-MODEL_NAME = "llama-3.3-70b-versatile"
-
-
-def _get_llm(temperature: float = 0.4) -> ChatGroq:
-    """Return a ChatGroq instance."""
-    return ChatGroq(
-        model=MODEL_NAME,
-        api_key=GROQ_API_KEY,
-        temperature=temperature,
-    )
-
-
-# ──────────────────────────────────────────────────────────────
-# JSON PARSING UTILITY
-# ──────────────────────────────────────────────────────────────
-def extract_json(text: str) -> dict | None:
-    """Robustly extract a JSON object from LLM output."""
-    text = re.sub(r"```(?:json)?\s*", "", text)
-    text = text.strip("`").strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"\{[\s\S]*\}", text)
-    if match:
-        try:
-            return json.loads(match.group())
-        except json.JSONDecodeError:
-            pass
-    return None
-
-
-# ──────────────────────────────────────────────────────────────
-# SYSTEM PROMPTS
-# ──────────────────────────────────────────────────────────────
-def _build_itinerary_system_prompt(preferences: list[str]) -> str:
-    pref_block = ""
-    if preferences:
-        pref_block = (
-            "\n\nThe traveller has the following known preferences – "
-            "incorporate them naturally into the plan:\n- "
-            + "\n- ".join(preferences)
-        )
-    return (
-        "You are Safarnama, an expert AI travel planner.\n"
-        "When asked to plan a trip, respond with ONLY a valid JSON object – "
-        "no extra text, no markdown fences, no explanation.\n\n"
-        "JSON schema:\n"
-        "{\n"
-        '  "itinerary": [\n'
-        "    {\n"
-        '      "day_number": 1,\n'
-        '      "title": "Day title",\n'
-        '      "activities": [\n'
-        "        {\n"
-        '          "time": "09:00 AM",\n'
-        '          "location_name": "Exact place name, City",\n'
-        '          "description": "Brief activity description",\n'
-        '          "cost_estimate": "$0 - $10"\n'
-        "        }\n"
-        "      ]\n"
-        "    }\n"
-        "  ]\n"
-        "}\n"
-        "Always include at least 3-4 activities per day."
-        + pref_block
-    )
-
-
-REPLAN_SYSTEM_PROMPT = (
-    "You are Safarnama, an expert AI travel planner.\n"
-    "You will be given an existing itinerary as JSON and a user request to modify it.\n"
-    "Apply ONLY the requested changes. Keep everything else identical.\n"
-    "Return ONLY the complete updated JSON (same schema) – no extra text, "
-    "no markdown fences."
-)
-
-PREFERENCE_SYSTEM_PROMPT = (
-    "You are a preference-extraction engine.\n"
-    "From the user message below, extract any travel-related preferences "
-    "(e.g., budget level, food preferences, activity interests, accommodation "
-    "style, travel pace, accessibility needs).\n"
-    'Return ONLY a JSON object: {"preferences": ["pref1", "pref2"]}\n'
-    'If no preferences are found, return: {"preferences": []}\n'
-    "No extra text."
-)
-
-CONVERSATIONAL_SYSTEM_PROMPT = (
-    "You are Safarnama, a friendly and knowledgeable AI travel assistant.\n"
-    "If the user's message is general conversation (greetings, questions about "
-    "travel, etc.) and NOT a request to plan or modify an itinerary, respond "
-    "naturally and helpfully. Keep responses concise and engaging."
-)
-
-
-# ──────────────────────────────────────────────────────────────
-# LLM CALL HELPERS
-# ──────────────────────────────────────────────────────────────
-def generate_itinerary(user_prompt: str, preferences: list[str]) -> dict | None:
-    llm = _get_llm(temperature=0.5)
-    system = _build_itinerary_system_prompt(preferences)
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        {"role": "user", "content": user_prompt},
-    ])
-    return extract_json(response.content)
-
-
-def replan_itinerary(
-    user_prompt: str, current_itinerary: dict, preferences: list[str]
-) -> dict | None:
-    llm = _get_llm(temperature=0.3)
-    pref_note = ""
-    if preferences:
-        pref_note = "\n\nPreferences: " + ", ".join(preferences)
-    user_message = (
-        f"Current itinerary:\n{json.dumps(current_itinerary, indent=2)}\n\n"
-        f"Requested change: {user_prompt}" + pref_note
-    )
-    response = llm.invoke([
-        {"role": "system", "content": REPLAN_SYSTEM_PROMPT},
-        {"role": "user", "content": user_message},
-    ])
-    return extract_json(response.content)
-
-
-def extract_preferences(user_message: str) -> list[str]:
-    llm = _get_llm(temperature=0.0)
-    response = llm.invoke([
-        {"role": "system", "content": PREFERENCE_SYSTEM_PROMPT},
-        {"role": "user", "content": user_message},
-    ])
-    data = extract_json(response.content)
-    if data and "preferences" in data:
-        return [p for p in data["preferences"] if isinstance(p, str) and p.strip()]
-    return []
-
-
-def conversational_reply(user_message: str, chat_history: list) -> str:
-    llm = _get_llm(temperature=0.6)
-    messages = [{"role": "system", "content": CONVERSATIONAL_SYSTEM_PROMPT}]
-    for msg in chat_history[-6:]:
-        messages.append({"role": msg["role"], "content": msg["content"]})
-    messages.append({"role": "user", "content": user_message})
-    return llm.invoke(messages).content
-
-
-def classify_intent(user_message: str, has_itinerary: bool) -> str:
-    llm = _get_llm(temperature=0.0)
-    system = (
-        "Classify the user's intent into exactly one word:\n"
-        "- 'plan' if they want to create a NEW travel itinerary or plan a trip\n"
-        "- 'modify' if they want to CHANGE, update, swap, or adjust an "
-        "EXISTING itinerary\n"
-        "- 'chat' if it is general conversation, a greeting, or a question\n\n"
-        f"Does the user currently have an active itinerary? "
-        f"{'Yes' if has_itinerary else 'No'}\n\n"
-        "Reply with ONLY one word: plan, modify, or chat."
-    )
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        {"role": "user", "content": user_message},
-    ])
-    word = response.content.strip().lower().strip(".")
-    if word in ("plan", "modify", "chat"):
-        return word
-    # Fallback heuristics
-    msg_lower = user_message.lower()
-    if has_itinerary and any(
-        k in msg_lower for k in ["change", "swap", "replace", "update", "modify"]
-    ):
-        return "modify"
-    if any(k in msg_lower for k in ["plan", "trip", "itinerary", "travel to", "days in"]):
-        return "plan"
-    return "chat"
-
-
-# ──────────────────────────────────────────────────────────────
 # GEOCODING (cached)
 # ──────────────────────────────────────────────────────────────
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -469,7 +290,7 @@ def render_itinerary(itinerary: dict):
 
 
 def render_map(itinerary: dict):
-    """Render an interactive Folium map as raw HTML (bypasses st_folium bugs)."""
+    """Render an interactive Folium map with numbered markers and route lines."""
     if not itinerary:
         return
     try:
@@ -484,38 +305,124 @@ def render_map(itinerary: dict):
 
         m = folium.Map(
             location=[avg_lat, avg_lon],
-            zoom_start=11,
-            tiles="CartoDB dark_matter",
+            zoom_start=13,
         )
+
+        # Add multiple tile layers for reliability
+        folium.TileLayer(
+            tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            attr="© OpenStreetMap contributors",
+            name="OpenStreetMap",
+        ).add_to(m)
+
 
         day_colors = [
             "#667eea", "#f093fb", "#4fd1c5", "#f6ad55",
             "#fc8181", "#68d391", "#63b3ed", "#d6bcfa",
         ]
 
+        # Group locations by day for drawing route lines
+        from collections import defaultdict
+        days = defaultdict(list)
+
+        stop_number = 0
         for loc in locations:
+            stop_number += 1
             ci = (
                 (loc["day"] - 1) % len(day_colors)
                 if isinstance(loc["day"], int)
                 else 0
             )
+            color = day_colors[ci]
+            days[loc["day"]].append(loc)
+
             popup_html = (
-                f"<b>Day {loc['day']}</b> · {loc['time']}<br>"
+                f"<b>Stop {stop_number}</b> · Day {loc['day']} · {loc['time']}<br>"
                 f"<span style='font-size:13px'>{loc['name']}</span>"
             )
-            folium.CircleMarker(
+
+            # Numbered marker icon
+            icon_html = f"""
+            <div style="
+                background: {color};
+                color: white;
+                width: 28px;
+                height: 28px;
+                border-radius: 50%;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-weight: 700;
+                font-size: 13px;
+                font-family: 'Inter', sans-serif;
+                border: 2.5px solid white;
+                box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+            ">{stop_number}</div>
+            """
+
+            folium.Marker(
                 location=[loc["lat"], loc["lon"]],
-                radius=9,
-                color=day_colors[ci],
-                fill=True,
-                fill_color=day_colors[ci],
-                fill_opacity=0.85,
-                popup=folium.Popup(popup_html, max_width=250),
-                tooltip=loc["name"],
+                popup=folium.Popup(popup_html, max_width=260),
+                tooltip=f"#{stop_number} {loc['name']}",
+                icon=folium.DivIcon(
+                    html=icon_html,
+                    icon_size=(28, 28),
+                    icon_anchor=(14, 14),
+                ),
             ).add_to(m)
 
-        # Render as raw HTML — avoids st_folium serialisation issues
-        st_html(m._repr_html_(), height=450)
+        # Draw route lines connecting stops within each day
+        for day_num, day_locs in days.items():
+            if len(day_locs) < 2:
+                continue
+            ci = (
+                (day_num - 1) % len(day_colors)
+                if isinstance(day_num, int)
+                else 0
+            )
+            coords = [[loc["lat"], loc["lon"]] for loc in day_locs]
+
+            # Route polyline
+            folium.PolyLine(
+                locations=coords,
+                color=day_colors[ci],
+                weight=3,
+                opacity=0.8,
+                dash_array="8 6",
+            ).add_to(m)
+
+            # Arrow markers at midpoints
+            for i in range(len(coords) - 1):
+                mid_lat = (coords[i][0] + coords[i + 1][0]) / 2
+                mid_lon = (coords[i][1] + coords[i + 1][1]) / 2
+
+                import math
+                dlat = coords[i + 1][0] - coords[i][0]
+                dlon = coords[i + 1][1] - coords[i][1]
+                angle = math.degrees(math.atan2(dlon, dlat))
+
+                arrow_html = f"""
+                <div style="
+                    color: {day_colors[ci]};
+                    font-size: 18px;
+                    font-weight: bold;
+                    transform: rotate({90 - angle}deg);
+                    text-shadow: 0 0 3px rgba(0,0,0,0.5);
+                ">➤</div>
+                """
+                folium.Marker(
+                    location=[mid_lat, mid_lon],
+                    icon=folium.DivIcon(
+                        html=arrow_html,
+                        icon_size=(18, 18),
+                        icon_anchor=(9, 9),
+                    ),
+                ).add_to(m)
+
+        # Render as raw HTML in iframe
+        import streamlit.components.v1 as components
+        map_html = m.get_root().render()
+        components.html(map_html, height=480)
 
     except Exception as e:
         st.warning(f"⚠️ Could not render the map: {e}")
@@ -597,9 +504,16 @@ if user_input := st.chat_input("Where would you like to go? ✈️"):
     with st.chat_message("user"):
         st.markdown(user_input)
 
-    # ── Background preference extraction (silent) ──
-    with st.spinner(""):
-        new_prefs = extract_preferences(user_input)
+    # ── Run the LangGraph agent ──
+    with st.chat_message("assistant"):
+        with st.spinner("🧠 Thinking…"):
+            result = run_agent(user_input, ud["preferences"], ud["itinerary"])
+
+        intent = result["intent"]
+        reply = result["chat_reply"]
+
+        # ── Update preferences silently ──
+        new_prefs = result.get("new_preferences", [])
         if new_prefs:
             existing = set(p.lower() for p in ud["preferences"])
             for p in new_prefs:
@@ -607,75 +521,33 @@ if user_input := st.chat_input("Where would you like to go? ✈️"):
                     ud["preferences"].append(p)
                     existing.add(p.lower())
 
-    # ── Classify user intent ──
-    has_itinerary = ud["itinerary"] is not None
-    intent = classify_intent(user_input, has_itinerary)
-
-    # ── Handle intent ──
-    if intent == "plan":
-        with st.chat_message("assistant"):
-            with st.spinner("✈️ Crafting your itinerary…"):
-                result = generate_itinerary(user_input, ud["preferences"])
-
-            if result and "itinerary" in result:
+        # ── Handle itinerary results ──
+        if intent == "plan":
+            itinerary = result.get("itinerary_result")
+            if itinerary and "itinerary" in itinerary:
                 if ud["itinerary"]:
                     ud["history"].append(copy.deepcopy(ud["itinerary"]))
-                ud["itinerary"] = result
-                reply = (
-                    "Here's your personalised itinerary! 🎒 "
-                    "Check the **Itinerary** and **Map** tabs above. "
-                    "Feel free to ask me to tweak anything."
-                )
+                ud["itinerary"] = itinerary
                 st.markdown(reply)
             else:
-                reply = (
-                    "I'm sorry, I couldn't generate a proper itinerary. "
-                    "Could you rephrase your request with the destination "
-                    "and number of days?"
-                )
                 st.warning(reply)
 
-        ud["messages"].append({"role": "assistant", "content": reply})
-        st.rerun()
-
-    elif intent == "modify":
-        if not has_itinerary:
-            with st.chat_message("assistant"):
-                reply = (
-                    "I don't have an active itinerary to modify yet. "
-                    "Tell me where you'd like to go and I'll plan one!"
-                )
+        elif intent == "modify":
+            itinerary = result.get("itinerary_result")
+            if result.get("error") == "no_existing_itinerary":
                 st.info(reply)
-            ud["messages"].append({"role": "assistant", "content": reply})
-        else:
-            with st.chat_message("assistant"):
-                with st.spinner("🔄 Updating your itinerary…"):
-                    result = replan_itinerary(
-                        user_input, ud["itinerary"], ud["preferences"]
-                    )
+            elif itinerary and "itinerary" in itinerary:
+                ud["history"].append(copy.deepcopy(ud["itinerary"]))
+                ud["itinerary"] = itinerary
+                st.markdown(reply)
+            else:
+                st.warning(reply)
 
-                if result and "itinerary" in result:
-                    ud["history"].append(copy.deepcopy(ud["itinerary"]))
-                    ud["itinerary"] = result
-                    reply = (
-                        "Done! I've updated your itinerary. ✏️ "
-                        "Check the tabs above. You can always hit "
-                        "**Undo** in the sidebar."
-                    )
-                    st.markdown(reply)
-                else:
-                    reply = (
-                        "I had trouble updating the itinerary. "
-                        "Could you try rephrasing your modification?"
-                    )
-                    st.warning(reply)
-
-            ud["messages"].append({"role": "assistant", "content": reply})
-            st.rerun()
-
-    else:  # chat
-        with st.chat_message("assistant"):
-            with st.spinner("💬"):
-                reply = conversational_reply(user_input, ud["messages"])
+        else:  # chat
             st.markdown(reply)
-        ud["messages"].append({"role": "assistant", "content": reply})
+
+    ud["messages"].append({"role": "assistant", "content": reply})
+
+    # Rerun for plan/modify to refresh map + itinerary tabs
+    if intent in ("plan", "modify"):
+        st.rerun()

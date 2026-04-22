@@ -1,4 +1,6 @@
 streamlit
 langchain-groq
+langchain-core
+langgraph
 geopy
 folium
