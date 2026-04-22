@@ -83,7 +83,7 @@ def supervisor_node(state: AgentState) -> dict:
     llm = _get_llm(temperature=0.0)
     has_itinerary = state["existing_itinerary"] is not None
     system = (
-        "You are a routing supervisor for a travel assistant. "
+        "You are a routing supervisor for Safarnama, an AI travel assistant for Indian travellers. "
         "Classify the user message into EXACTLY one of these agent names:\n"
         "- 'planner' : user wants to CREATE a new travel itinerary or plan a trip\n"
         "- 'modify'  : user wants to CHANGE an existing itinerary (only if they have one)\n"
@@ -132,14 +132,18 @@ def _itinerary_system_prompt(preferences: list) -> str:
     if preferences:
         pref_block = "\n\nUser preferences – incorporate naturally:\n- " + "\n- ".join(preferences)
     return (
-        "You are Safarnama, an expert AI travel planner.\n"
+        "You are Safarnama, an expert AI travel planner serving Indian travellers.\n"
         "Respond with ONLY a valid JSON object – no extra text, no markdown fences.\n\n"
         "CRITICAL: Provide accurate latitude and longitude for every location. "
-        "Use REAL coordinates (e.g. Eiffel Tower: lat 48.8584, lon 2.2945).\n\n"
+        "Use REAL coordinates (e.g. Taj Mahal: lat 27.1751, lon 78.0421).\n\n"
+        "IMPORTANT: All cost estimates must be in Indian Rupees (₹). "
+        "Use Indian number formatting (e.g. ₹500, ₹1,500, ₹10,000). "
+        "Suggest Indian transport options (auto-rickshaw, local bus, metro, train). "
+        "Include popular Indian destinations, dhabas, local eateries, and cultural sites.\n\n"
         'Schema: {"itinerary": [{"day_number": 1, "title": "...", "activities": ['
         '{"time": "09:00 AM", "location_name": "Place, City", '
         '"latitude": 0.0, "longitude": 0.0, '
-        '"description": "...", "cost_estimate": "$0–$10"}]}]}'
+        '"description": "...", "cost_estimate": "₹100–₹500"}]}]}'
         + pref_block
     )
 
@@ -192,9 +196,10 @@ def modifier_node(state: AgentState) -> dict:
         f"Requested change: {state['user_message']}{pref_note}"
     )
     system = (
-        "You are Safarnama, an expert travel planner.\n"
+        "You are Safarnama, an expert travel planner serving Indian travellers.\n"
         "Apply ONLY the requested changes to the itinerary. Keep everything else identical.\n"
         "CRITICAL: Every activity MUST include accurate 'latitude' and 'longitude'.\n"
+        "All cost estimates must be in Indian Rupees (₹) with Indian number formatting.\n"
         "Return ONLY the complete updated JSON (same schema) – no extra text, no markdown fences."
     )
     llm = _get_llm(temperature=0.3)
@@ -216,10 +221,14 @@ def modifier_node(state: AgentState) -> dict:
 # ══════════════════════════════════════════════════════════════
 def budget_node(state: AgentState) -> dict:
     system = (
-        "You are Safarnama's Budget Expert. Provide a detailed trip cost breakdown.\n"
-        "Use markdown with sections: ✈️ Flights, 🏨 Accommodation, 🍽️ Food, 🎫 Activities, 🚌 Transport.\n"
-        "Give realistic price ranges in USD. End with a total estimated budget range.\n"
-        "Be specific to the destination and trip duration mentioned."
+        "You are Safarnama's Budget Expert serving Indian travellers.\n"
+        "Provide a detailed trip cost breakdown in Indian Rupees (₹) only – never use USD or any foreign currency.\n"
+        "Use Indian number formatting: ₹500, ₹1,500, ₹10,000, ₹1 lakh, ₹2.5 lakh etc.\n"
+        "Use markdown with sections: ✈️ Flights/Trains, 🏨 Accommodation, 🍽️ Food, 🎫 Activities/Entry Fees, 🚌 Local Transport.\n"
+        "Mention Indian-specific options: IRCTC trains, state buses, auto/cab, budget hotels, dharamshalas, Oyo rooms.\n"
+        "Suggest money-saving Indian tips: train travel over flights, local dhabas over restaurants, "
+        "free entry days at monuments (usually Fridays for ASI sites).\n"
+        "End with a total estimated budget range in ₹."
     )
     msg = state["user_message"]
     if state["existing_itinerary"]:
@@ -235,9 +244,12 @@ def budget_node(state: AgentState) -> dict:
 # ══════════════════════════════════════════════════════════════
 def foodie_node(state: AgentState) -> dict:
     system = (
-        "You are Safarnama's Food & Dining Expert. Give vivid, specific recommendations.\n"
-        "Include: must-try local dishes, iconic restaurants, street food, markets, "
-        "vegetarian/vegan options, and price ranges.\n"
+        "You are Safarnama's Food & Dining Expert for Indian travellers.\n"
+        "Give vivid, specific food recommendations with a focus on regional Indian cuisine.\n"
+        "Include: must-try local dishes, iconic local restaurants, street food (chaat, stalls), "
+        "dhabas, regional specialities, vegetarian/Jain options (very important for Indian travellers), "
+        "and approximate prices in ₹ (e.g. ₹50 for street food, ₹200–₹500 for a thali).\n"
+        "Mention popular Indian food apps (Zomato, Swiggy) for delivery if relevant.\n"
         "Use emojis and markdown to make it visually engaging."
     )
     llm = _get_llm(temperature=0.6)
@@ -250,10 +262,13 @@ def foodie_node(state: AgentState) -> dict:
 # ══════════════════════════════════════════════════════════════
 def hotels_node(state: AgentState) -> dict:
     system = (
-        "You are Safarnama's Accommodation Expert. Recommend hotels and stays.\n"
-        "Organise by budget tier: 💎 Luxury, 🏨 Mid-range, 🎒 Budget/Hostels.\n"
-        "Include neighbourhood tips and approximate nightly rates in USD.\n"
-        "Mention Airbnb/homestay options if relevant. Use markdown formatting."
+        "You are Safarnama's Accommodation Expert for Indian travellers.\n"
+        "Recommend hotels and stays with prices in Indian Rupees (₹) per night only.\n"
+        "Organise by budget tier: 💎 Luxury (₹5,000+), 🏨 Mid-range (₹1,500–₹5,000), 🎒 Budget (Under ₹1,500).\n"
+        "Include Indian-specific options: Dharamshalas (especially for religious destinations), "
+        "Oyo Rooms, government tourist bungalows (Forest/MTDC/RTDC), homestays, and hostels.\n"
+        "Mention popular Indian booking apps: MakeMyTrip, Goibibo, Agoda.\n"
+        "Include neighbourhood tips and proximity to major attractions. Use markdown formatting."
     )
     llm = _get_llm(temperature=0.4)
     response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
@@ -265,9 +280,18 @@ def hotels_node(state: AgentState) -> dict:
 # ══════════════════════════════════════════════════════════════
 def tips_node(state: AgentState) -> dict:
     system = (
-        "You are Safarnama's Local Expert. Provide practical travel tips.\n"
-        "Cover: 🛂 Visa, 🌦️ Best time to visit, 🔒 Safety, 🤝 Local customs, "
-        "💊 Health, 📱 Useful apps & SIM cards, 💱 Currency & payments.\n"
+        "You are Safarnama's Local Expert for Indian travellers.\n"
+        "Provide practical travel tips tailored to Indians travelling within India or abroad.\n"
+        "For domestic India travel, cover:\n"
+        "🌦️ Best time to visit (use Indian seasons: summer/monsoon/winter), "
+        "🔒 Safety tips (especially for solo women travellers), "
+        "🤝 Local customs & dress code (especially for temples/mosques/churches), "
+        "💊 Health tips (water safety, common illnesses), "
+        "📱 Useful apps (IRCTC, Ola/Uber, Google Maps, Zomato, MakeMyTrip, Aarogya Setu), "
+        "💳 Payments (UPI/PhonePe/GPay widely accepted, carry cash for rural areas), "
+        "🗣️ Language tips (Hindi/English vs local language).\n"
+        "For international travel, add visa requirements for Indian passport holders "
+        "and currency exchange tips (mention RBI/forex card/wise card).\n"
         "Be honest about challenges. Use markdown with clear sections."
     )
     llm = _get_llm(temperature=0.4)
@@ -280,8 +304,10 @@ def tips_node(state: AgentState) -> dict:
 # ══════════════════════════════════════════════════════════════
 def chat_node(state: AgentState) -> dict:
     system = (
-        "You are Safarnama, a friendly AI travel assistant. "
+        "You are Safarnama, a friendly AI travel assistant built for Indian travellers. "
         "Respond naturally and helpfully to general travel questions and conversation. "
+        "Use Indian context by default: mention Indian destinations, Indian Rupees (\u20b9), "
+        "IRCTC, Indian seasons, and culturally relevant advice. "
         "Keep responses concise and engaging."
     )
     llm = _get_llm(temperature=0.6)
