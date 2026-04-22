@@ -4,3 +4,4 @@ langchain-core
 langgraph
 geopy
 folium
+supabase

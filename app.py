@@ -1,138 +1,134 @@
 """
 Safarnama – AI-Powered Travel Planner
-A single-page Streamlit app powered by Groq (llama-3.3-70b-versatile).
-Features: signup/login auth, conversational itinerary generation,
-silent preference learning, smart replanning, undo history, interactive map.
-
-Core LLM reasoning runs through a LangGraph StateGraph (see agent.py).
+Streamlit app with Supabase persistence, chat history, and interactive maps.
 """
 
 import copy
 import hashlib
 import json
+import math
 import secrets as py_secrets
 import time
+import uuid as uuid_lib
+from collections import defaultdict
+from datetime import datetime, timezone
 
 import folium
 import streamlit as st
 from geopy.geocoders import Nominatim
-
+from supabase import create_client, Client
 
 from agent import run_agent
 
-# ──────────────────────────────────────────────────────────────
-# PAGE CONFIG
-# ──────────────────────────────────────────────────────────────
-st.set_page_config(
-    page_title="Safarnama – AI Travel Planner",
-    page_icon="🧳",
-    layout="wide",
-)
+# ── PAGE CONFIG ──
+st.set_page_config(page_title="Safarnama – AI Travel Planner", page_icon="🧳", layout="wide")
 
-# ──────────────────────────────────────────────────────────────
-# CUSTOM CSS
-# ──────────────────────────────────────────────────────────────
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+# ── SUPABASE CLIENT ──
+supabase_client: Client = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
 
-    html, body, [class*="st-"] {
-        font-family: 'Inter', sans-serif;
-    }
+# ── CSS ──
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+html, body, [class*="st-"] { font-family: 'Inter', sans-serif; }
+section[data-testid="stSidebar"] { background: linear-gradient(160deg, #0f0c29, #302b63, #24243e); }
+section[data-testid="stSidebar"] .stMarkdown h1,
+section[data-testid="stSidebar"] .stMarkdown h2,
+section[data-testid="stSidebar"] .stMarkdown h3 { color: #e0d7ff; }
+.pref-badge {
+    display: inline-block; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    color: white; padding: 4px 12px; border-radius: 20px; margin: 3px;
+    font-size: 0.82rem; font-weight: 600; letter-spacing: 0.3px;
+}
+.hero-title {
+    font-size: 2.6rem; font-weight: 700;
+    background: linear-gradient(135deg, #667eea, #f093fb);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 0;
+}
+.hero-sub { font-size: 1.05rem; color: #888; margin-top: -6px; margin-bottom: 24px; }
+details[data-testid="stExpander"] {
+    border: 1px solid rgba(102, 126, 234, 0.25); border-radius: 12px;
+    margin-bottom: 10px; transition: box-shadow 0.3s ease;
+}
+details[data-testid="stExpander"]:hover { box-shadow: 0 0 18px rgba(102, 126, 234, 0.2); }
+.auth-title {
+    font-size: 2.8rem; font-weight: 700; text-align: center;
+    background: linear-gradient(135deg, #667eea, #f093fb);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 4px;
+}
+.auth-sub { text-align: center; color: #999; font-size: 0.95rem; margin-bottom: 30px; }
+.chat-item {
+    padding: 8px 12px; border-radius: 8px; margin-bottom: 4px; cursor: pointer;
+    color: #ccc; font-size: 0.85rem; border: 1px solid rgba(255,255,255,0.08);
+    transition: all 0.2s ease; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chat-item:hover { background: rgba(102, 126, 234, 0.2); color: white; }
+.chat-item-active {
+    background: rgba(102, 126, 234, 0.3); color: white;
+    border-color: rgba(102, 126, 234, 0.5);
+}
+</style>
+""", unsafe_allow_html=True)
 
-    section[data-testid="stSidebar"] {
-        background: linear-gradient(160deg, #0f0c29, #302b63, #24243e);
-    }
-    section[data-testid="stSidebar"] .stMarkdown h1,
-    section[data-testid="stSidebar"] .stMarkdown h2,
-    section[data-testid="stSidebar"] .stMarkdown h3 {
-        color: #e0d7ff;
-    }
-
-    .pref-badge {
-        display: inline-block;
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        color: white;
-        padding: 4px 12px;
-        border-radius: 20px;
-        margin: 3px;
-        font-size: 0.82rem;
-        font-weight: 600;
-        letter-spacing: 0.3px;
-    }
-
-    .hero-title {
-        font-size: 2.6rem;
-        font-weight: 700;
-        background: linear-gradient(135deg, #667eea, #f093fb);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 0;
-    }
-    .hero-sub {
-        font-size: 1.05rem;
-        color: #888;
-        margin-top: -6px;
-        margin-bottom: 24px;
-    }
-
-    details[data-testid="stExpander"] {
-        border: 1px solid rgba(102, 126, 234, 0.25);
-        border-radius: 12px;
-        margin-bottom: 10px;
-        transition: box-shadow 0.3s ease;
-    }
-    details[data-testid="stExpander"]:hover {
-        box-shadow: 0 0 18px rgba(102, 126, 234, 0.2);
-    }
-
-    .auth-title {
-        font-size: 2.8rem;
-        font-weight: 700;
-        text-align: center;
-        background: linear-gradient(135deg, #667eea, #f093fb);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 4px;
-    }
-    .auth-sub {
-        text-align: center;
-        color: #999;
-        font-size: 0.95rem;
-        margin-bottom: 30px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# ──────────────────────────────────────────────────────────────
-# SESSION STATE INITIALISATION
-# ──────────────────────────────────────────────────────────────
-if "users" not in st.session_state:
-    st.session_state.users = {}           # {username: {hash, salt}}
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-if "current_user" not in st.session_state:
-    st.session_state.current_user = None
-if "user_data" not in st.session_state:
-    st.session_state.user_data = {}       # {username: {messages, itinerary, ...}}
+# ── SESSION STATE ──
+for key, default in [
+    ("authenticated", False), ("current_user", None),
+    ("active_convo_id", None), ("messages", []),
+    ("itinerary", None), ("preferences", []),
+    ("conversations_list", []),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 
-# ──────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════
+# SESSION MANAGEMENT
+# ══════════════════════════════════════════════════════════════
+def check_existing_session() -> str | None:
+    token = st.query_params.get("token")
+    if not token:
+        return None
+    try:
+        now_str = datetime.now(timezone.utc).isoformat()
+        result = (supabase_client.table("sessions").select("username")
+                  .eq("session_token", token).gte("expires_at", now_str).execute())
+        if result.data:
+            return result.data[0]["username"]
+    except Exception:
+        pass
+    return None
+
+def create_session(username: str):
+    token = str(uuid_lib.uuid4())
+    supabase_client.table("sessions").insert({"session_token": token, "username": username}).execute()
+    st.query_params["token"] = token
+
+def destroy_session():
+    token = st.query_params.get("token")
+    if token:
+        try:
+            supabase_client.table("sessions").delete().eq("session_token", token).execute()
+        except Exception:
+            pass
+    st.query_params.clear()
+
+# Auto-login
+if not st.session_state.authenticated:
+    _session_user = check_existing_session()
+    if _session_user:
+        st.session_state.authenticated = True
+        st.session_state.current_user = _session_user
+
+
+# ══════════════════════════════════════════════════════════════
 # AUTH HELPERS
-# ──────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════
 def _hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
-    """Hash a password with SHA-256 and a random salt."""
     if salt is None:
         salt = py_secrets.token_hex(16)
-    hashed = hashlib.sha256((salt + password).encode()).hexdigest()
-    return hashed, salt
-
+    return hashlib.sha256((salt + password).encode()).hexdigest(), salt
 
 def do_signup(username: str, password: str) -> tuple[bool, str]:
-    """Register a new user. Returns (success, message)."""
     username = username.strip().lower()
     if not username or not password:
         return False, "Please fill in both fields."
@@ -140,77 +136,141 @@ def do_signup(username: str, password: str) -> tuple[bool, str]:
         return False, "Username must be at least 3 characters."
     if len(password) < 4:
         return False, "Password must be at least 4 characters."
-    if username in st.session_state.users:
+    existing = supabase_client.table("users").select("id").eq("username", username).execute()
+    if existing.data:
         return False, "Username already taken. Try another."
     hashed, salt = _hash_password(password)
-    st.session_state.users[username] = {"hash": hashed, "salt": salt}
+    supabase_client.table("users").insert({"username": username, "password_hash": hashed, "salt": salt}).execute()
     return True, "✅ Account created! You can now log in."
 
-
 def do_login(username: str, password: str) -> tuple[bool, str]:
-    """Authenticate a user. Returns (success, message)."""
     username = username.strip().lower()
     if not username or not password:
         return False, "Please fill in both fields."
-    if username not in st.session_state.users:
+    result = supabase_client.table("users").select("*").eq("username", username).execute()
+    if not result.data:
         return False, "User not found. Please sign up first."
-    user_rec = st.session_state.users[username]
+    user_rec = result.data[0]
     hashed, _ = _hash_password(password, user_rec["salt"])
-    if hashed == user_rec["hash"]:
+    if hashed == user_rec["password_hash"]:
         return True, "Welcome back!"
     return False, "Incorrect password."
 
 
-def get_user_data() -> dict:
-    """Get or initialise the data bucket for the current user."""
-    user = st.session_state.current_user
-    if user not in st.session_state.user_data:
-        st.session_state.user_data[user] = {
-            "messages": [],
-            "itinerary": None,
-            "preferences": [],
-            "history": [],
-        }
-    return st.session_state.user_data[user]
+# ══════════════════════════════════════════════════════════════
+# DATABASE HELPERS
+# ══════════════════════════════════════════════════════════════
+def db_load_conversations(username: str) -> list[dict]:
+    result = (supabase_client.table("conversations").select("id, title, updated_at")
+              .eq("username", username).order("updated_at", desc=True).execute())
+    return result.data or []
+
+def db_create_conversation(username: str, title: str) -> int:
+    result = supabase_client.table("conversations").insert({"username": username, "title": title}).execute()
+    return result.data[0]["id"]
+
+def db_update_conversation(convo_id: int, title: str | None = None):
+    updates = {"updated_at": datetime.now(timezone.utc).isoformat()}
+    if title:
+        updates["title"] = title
+    supabase_client.table("conversations").update(updates).eq("id", convo_id).execute()
+
+def db_delete_conversation(convo_id: int):
+    supabase_client.table("conversations").delete().eq("id", convo_id).execute()
+
+def db_load_messages(convo_id: int) -> list[dict]:
+    result = (supabase_client.table("chat_messages").select("role, content")
+              .eq("conversation_id", convo_id).order("created_at").execute())
+    return result.data or []
+
+def db_save_message(convo_id: int, role: str, content: str):
+    supabase_client.table("chat_messages").insert({"conversation_id": convo_id, "role": role, "content": content}).execute()
+
+def db_load_current_itinerary(convo_id: int) -> dict | None:
+    result = (supabase_client.table("itineraries").select("itinerary_data")
+              .eq("conversation_id", convo_id).eq("is_current", True)
+              .order("created_at", desc=True).limit(1).execute())
+    if result.data:
+        return result.data[0]["itinerary_data"]
+    return None
+
+def db_save_itinerary(convo_id: int, data: dict):
+    supabase_client.table("itineraries").update({"is_current": False}).eq("conversation_id", convo_id).eq("is_current", True).execute()
+    supabase_client.table("itineraries").insert({"conversation_id": convo_id, "itinerary_data": json.dumps(data) if isinstance(data, dict) else data, "is_current": True}).execute()
+
+def db_undo_itinerary(convo_id: int) -> dict | None:
+    current = (supabase_client.table("itineraries").select("id")
+               .eq("conversation_id", convo_id).eq("is_current", True)
+               .order("created_at", desc=True).limit(1).execute())
+    if not current.data:
+        return None
+    supabase_client.table("itineraries").delete().eq("id", current.data[0]["id"]).execute()
+    prev = (supabase_client.table("itineraries").select("id, itinerary_data")
+            .eq("conversation_id", convo_id).order("created_at", desc=True).limit(1).execute())
+    if prev.data:
+        supabase_client.table("itineraries").update({"is_current": True}).eq("id", prev.data[0]["id"]).execute()
+        return prev.data[0]["itinerary_data"]
+    return None
+
+def db_get_undo_count(convo_id: int) -> int:
+    result = (supabase_client.table("itineraries").select("id")
+              .eq("conversation_id", convo_id).execute())
+    return max(0, len(result.data) - 1) if result.data else 0
+
+def db_load_preferences(username: str) -> list[str]:
+    result = supabase_client.table("preferences").select("preference").eq("username", username).execute()
+    return [p["preference"] for p in (result.data or [])]
+
+def db_save_preference(username: str, pref: str):
+    try:
+        supabase_client.table("preferences").upsert(
+            {"username": username, "preference": pref},
+            on_conflict="username,preference"
+        ).execute()
+    except Exception:
+        pass
 
 
-# ──────────────────────────────────────────────────────────────
-# AUTH PAGE (shown when not logged in)
-# ──────────────────────────────────────────────────────────────
+def load_conversation_data(convo_id: int):
+    """Load messages and itinerary for a conversation into session state."""
+    st.session_state.active_convo_id = convo_id
+    st.session_state.messages = db_load_messages(convo_id)
+    itinerary = db_load_current_itinerary(convo_id)
+    if isinstance(itinerary, str):
+        try:
+            itinerary = json.loads(itinerary)
+        except Exception:
+            itinerary = None
+    st.session_state.itinerary = itinerary
+
+
+# ══════════════════════════════════════════════════════════════
+# AUTH PAGE
+# ══════════════════════════════════════════════════════════════
 if not st.session_state.authenticated:
     st.markdown('<p class="auth-title">🧳 Safarnama</p>', unsafe_allow_html=True)
-    st.markdown(
-        '<p class="auth-sub">Your personal AI travel planner — sign in to get started</p>',
-        unsafe_allow_html=True,
-    )
-
+    st.markdown('<p class="auth-sub">Your personal AI travel planner — sign in to get started</p>', unsafe_allow_html=True)
     login_tab, signup_tab = st.tabs(["🔑 Log In", "✨ Sign Up"])
-
     with login_tab:
         with st.form("login_form"):
             l_user = st.text_input("Username", key="login_user")
             l_pass = st.text_input("Password", type="password", key="login_pass")
-            submitted = st.form_submit_button("Log In", use_container_width=True)
-            if submitted:
+            if st.form_submit_button("Log In", use_container_width=True):
                 ok, msg = do_login(l_user, l_pass)
                 if ok:
+                    uname = l_user.strip().lower()
                     st.session_state.authenticated = True
-                    st.session_state.current_user = l_user.strip().lower()
+                    st.session_state.current_user = uname
+                    create_session(uname)
                     st.rerun()
                 else:
                     st.error(msg)
-
     with signup_tab:
         with st.form("signup_form"):
             s_user = st.text_input("Choose a username", key="signup_user")
             s_pass = st.text_input("Choose a password", type="password", key="signup_pass")
-            s_pass2 = st.text_input(
-                "Confirm password", type="password", key="signup_pass2"
-            )
-            submitted = st.form_submit_button(
-                "Create Account", use_container_width=True
-            )
-            if submitted:
+            s_pass2 = st.text_input("Confirm password", type="password", key="signup_pass2")
+            if st.form_submit_button("Create Account", use_container_width=True):
                 if s_pass != s_pass2:
                     st.error("Passwords don't match.")
                 else:
@@ -219,18 +279,25 @@ if not st.session_state.authenticated:
                         st.success(msg)
                     else:
                         st.error(msg)
-
-    st.stop()  # ← Nothing below runs until user is authenticated
+    st.stop()
 
 # ══════════════════════════════════════════════════════════════
-# MAIN APP — only reached when authenticated
+# MAIN APP (authenticated)
 # ══════════════════════════════════════════════════════════════
+username = st.session_state.current_user
 
-ud = get_user_data()  # shorthand for the current user's data bucket
+# Load preferences from DB
+st.session_state.preferences = db_load_preferences(username)
 
-# ──────────────────────────────────────────────────────────────
-# GEOCODING (cached)
-# ──────────────────────────────────────────────────────────────
+# Load conversations list
+st.session_state.conversations_list = db_load_conversations(username)
+
+# If active convo but no messages loaded, load them
+if st.session_state.active_convo_id and not st.session_state.messages:
+    load_conversation_data(st.session_state.active_convo_id)
+
+
+# ── GEOCODING ──
 @st.cache_data(show_spinner=False, ttl=3600)
 def geocode_location(location_name: str) -> tuple[float, float] | None:
     try:
@@ -244,7 +311,7 @@ def geocode_location(location_name: str) -> tuple[float, float] | None:
 
 
 def get_itinerary_locations(itinerary: dict) -> list[dict]:
-    locations: list[dict] = []
+    locations = []
     if not itinerary or "itinerary" not in itinerary:
         return locations
     for day in itinerary["itinerary"]:
@@ -253,22 +320,23 @@ def get_itinerary_locations(itinerary: dict) -> list[dict]:
             name = act.get("location_name", "")
             if not name:
                 continue
+            lat, lon = act.get("latitude"), act.get("longitude")
+            if lat is not None and lon is not None:
+                try:
+                    lat, lon = float(lat), float(lon)
+                    if -90 <= lat <= 90 and -180 <= lon <= 180:
+                        locations.append({"name": name, "lat": lat, "lon": lon, "day": day_num, "time": act.get("time", "")})
+                        continue
+                except (ValueError, TypeError):
+                    pass
             coords = geocode_location(name)
             if coords:
-                locations.append({
-                    "name": name,
-                    "lat": coords[0],
-                    "lon": coords[1],
-                    "day": day_num,
-                    "time": act.get("time", ""),
-                })
+                locations.append({"name": name, "lat": coords[0], "lon": coords[1], "day": day_num, "time": act.get("time", "")})
             time.sleep(0.15)
     return locations
 
 
-# ──────────────────────────────────────────────────────────────
-# RENDER HELPERS
-# ──────────────────────────────────────────────────────────────
+# ── RENDER HELPERS ──
 def render_itinerary(itinerary: dict):
     if not itinerary or "itinerary" not in itinerary:
         return
@@ -290,7 +358,6 @@ def render_itinerary(itinerary: dict):
 
 
 def render_map(itinerary: dict):
-    """Render an interactive Folium map with numbered markers and route lines."""
     if not itinerary:
         return
     try:
@@ -299,149 +366,88 @@ def render_map(itinerary: dict):
         if not locations:
             st.info("Could not geocode any locations for the map.")
             return
-
-        avg_lat = sum(loc["lat"] for loc in locations) / len(locations)
-        avg_lon = sum(loc["lon"] for loc in locations) / len(locations)
-
-        m = folium.Map(
-            location=[avg_lat, avg_lon],
-            zoom_start=13,
-        )
-
-        # Add multiple tile layers for reliability
-        folium.TileLayer(
-            tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-            attr="© OpenStreetMap contributors",
-            name="OpenStreetMap",
-        ).add_to(m)
-
-
-        day_colors = [
-            "#667eea", "#f093fb", "#4fd1c5", "#f6ad55",
-            "#fc8181", "#68d391", "#63b3ed", "#d6bcfa",
-        ]
-
-        # Group locations by day for drawing route lines
-        from collections import defaultdict
+        avg_lat = sum(l["lat"] for l in locations) / len(locations)
+        avg_lon = sum(l["lon"] for l in locations) / len(locations)
+        m = folium.Map(location=[avg_lat, avg_lon], zoom_start=13)
+        folium.TileLayer(tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+                         attr="© OpenStreetMap contributors", name="OpenStreetMap").add_to(m)
+        day_colors = ["#667eea", "#f093fb", "#4fd1c5", "#f6ad55", "#fc8181", "#68d391", "#63b3ed", "#d6bcfa"]
         days = defaultdict(list)
-
         stop_number = 0
         for loc in locations:
             stop_number += 1
-            ci = (
-                (loc["day"] - 1) % len(day_colors)
-                if isinstance(loc["day"], int)
-                else 0
-            )
+            ci = (loc["day"] - 1) % len(day_colors) if isinstance(loc["day"], int) else 0
             color = day_colors[ci]
             days[loc["day"]].append(loc)
-
-            popup_html = (
-                f"<b>Stop {stop_number}</b> · Day {loc['day']} · {loc['time']}<br>"
-                f"<span style='font-size:13px'>{loc['name']}</span>"
-            )
-
-            # Numbered marker icon
-            icon_html = f"""
-            <div style="
-                background: {color};
-                color: white;
-                width: 28px;
-                height: 28px;
-                border-radius: 50%;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                font-weight: 700;
-                font-size: 13px;
-                font-family: 'Inter', sans-serif;
-                border: 2.5px solid white;
-                box-shadow: 0 2px 6px rgba(0,0,0,0.35);
-            ">{stop_number}</div>
-            """
-
-            folium.Marker(
-                location=[loc["lat"], loc["lon"]],
-                popup=folium.Popup(popup_html, max_width=260),
-                tooltip=f"#{stop_number} {loc['name']}",
-                icon=folium.DivIcon(
-                    html=icon_html,
-                    icon_size=(28, 28),
-                    icon_anchor=(14, 14),
-                ),
-            ).add_to(m)
-
-        # Draw route lines connecting stops within each day
+            popup_html = f"<b>Stop {stop_number}</b> · Day {loc['day']} · {loc['time']}<br><span style='font-size:13px'>{loc['name']}</span>"
+            icon_html = f"""<div style="background:{color};color:white;width:28px;height:28px;border-radius:50%;
+                display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;
+                font-family:'Inter',sans-serif;border:2.5px solid white;box-shadow:0 2px 6px rgba(0,0,0,0.35);
+            ">{stop_number}</div>"""
+            folium.Marker(location=[loc["lat"], loc["lon"]], popup=folium.Popup(popup_html, max_width=260),
+                          tooltip=f"#{stop_number} {loc['name']}",
+                          icon=folium.DivIcon(html=icon_html, icon_size=(28, 28), icon_anchor=(14, 14))).add_to(m)
         for day_num, day_locs in days.items():
             if len(day_locs) < 2:
                 continue
-            ci = (
-                (day_num - 1) % len(day_colors)
-                if isinstance(day_num, int)
-                else 0
-            )
-            coords = [[loc["lat"], loc["lon"]] for loc in day_locs]
-
-            # Route polyline
-            folium.PolyLine(
-                locations=coords,
-                color=day_colors[ci],
-                weight=3,
-                opacity=0.8,
-                dash_array="8 6",
-            ).add_to(m)
-
-            # Arrow markers at midpoints
+            ci = (day_num - 1) % len(day_colors) if isinstance(day_num, int) else 0
+            coords = [[l["lat"], l["lon"]] for l in day_locs]
+            folium.PolyLine(locations=coords, color=day_colors[ci], weight=3, opacity=0.8, dash_array="8 6").add_to(m)
             for i in range(len(coords) - 1):
-                mid_lat = (coords[i][0] + coords[i + 1][0]) / 2
-                mid_lon = (coords[i][1] + coords[i + 1][1]) / 2
-
-                import math
-                dlat = coords[i + 1][0] - coords[i][0]
-                dlon = coords[i + 1][1] - coords[i][1]
-                angle = math.degrees(math.atan2(dlon, dlat))
-
-                arrow_html = f"""
-                <div style="
-                    color: {day_colors[ci]};
-                    font-size: 18px;
-                    font-weight: bold;
-                    transform: rotate({90 - angle}deg);
-                    text-shadow: 0 0 3px rgba(0,0,0,0.5);
-                ">➤</div>
-                """
-                folium.Marker(
-                    location=[mid_lat, mid_lon],
-                    icon=folium.DivIcon(
-                        html=arrow_html,
-                        icon_size=(18, 18),
-                        icon_anchor=(9, 9),
-                    ),
-                ).add_to(m)
-
-        # Render as raw HTML in iframe
+                mid = [(coords[i][0] + coords[i+1][0])/2, (coords[i][1] + coords[i+1][1])/2]
+                angle = math.degrees(math.atan2(coords[i+1][1]-coords[i][1], coords[i+1][0]-coords[i][0]))
+                arrow = f'<div style="color:{day_colors[ci]};font-size:18px;font-weight:bold;transform:rotate({90-angle}deg);text-shadow:0 0 3px rgba(0,0,0,0.5);">➤</div>'
+                folium.Marker(location=mid, icon=folium.DivIcon(html=arrow, icon_size=(18,18), icon_anchor=(9,9))).add_to(m)
         import streamlit.components.v1 as components
-        map_html = m.get_root().render()
-        components.html(map_html, height=480)
-
+        components.html(m.get_root().render(), height=480)
     except Exception as e:
         st.warning(f"⚠️ Could not render the map: {e}")
 
 
-# ──────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════
 # SIDEBAR
-# ──────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════
 with st.sidebar:
     st.markdown("## 🧳 Safarnama")
-    st.caption(f"Logged in as **{st.session_state.current_user}**")
+    st.caption(f"Logged in as **{username}**")
+    st.divider()
+
+    # ── New Chat ──
+    if st.button("➕ New Chat", use_container_width=True):
+        st.session_state.active_convo_id = None
+        st.session_state.messages = []
+        st.session_state.itinerary = None
+        st.rerun()
+
+    # ── Chat History ──
+    st.markdown("### 💬 Chat History")
+    convos = st.session_state.conversations_list
+    if convos:
+        for convo in convos:
+            is_active = st.session_state.active_convo_id == convo["id"]
+            css_class = "chat-item chat-item-active" if is_active else "chat-item"
+            col_btn, col_del = st.columns([5, 1])
+            with col_btn:
+                if st.button(f"📝 {convo['title'][:30]}", key=f"convo_{convo['id']}", use_container_width=True):
+                    load_conversation_data(convo["id"])
+                    st.rerun()
+            with col_del:
+                if st.button("🗑", key=f"del_{convo['id']}"):
+                    db_delete_conversation(convo["id"])
+                    if st.session_state.active_convo_id == convo["id"]:
+                        st.session_state.active_convo_id = None
+                        st.session_state.messages = []
+                        st.session_state.itinerary = None
+                    st.rerun()
+    else:
+        st.caption("No chats yet. Start a conversation!")
+
     st.divider()
 
     # ── Learned Profile ──
     st.markdown("### 🧠 Learned Profile")
-    if ud["preferences"]:
-        badges = "".join(
-            f'<span class="pref-badge">{p}</span>' for p in ud["preferences"]
-        )
+    if st.session_state.preferences:
+        badges = "".join(f'<span class="pref-badge">{p}</span>' for p in st.session_state.preferences)
         st.markdown(badges, unsafe_allow_html=True)
     else:
         st.caption("No preferences detected yet. Start chatting!")
@@ -450,104 +456,108 @@ with st.sidebar:
 
     # ── Version History ──
     st.markdown("### ⏪ Version History")
-    undo_count = len(ud["history"])
+    undo_count = db_get_undo_count(st.session_state.active_convo_id) if st.session_state.active_convo_id else 0
     st.caption(f"{undo_count} undo step{'s' if undo_count != 1 else ''} available")
     if undo_count > 0:
         if st.button("↩️  Undo Last Replan", use_container_width=True):
-            ud["itinerary"] = ud["history"].pop()
+            prev = db_undo_itinerary(st.session_state.active_convo_id)
+            if prev:
+                if isinstance(prev, str):
+                    prev = json.loads(prev)
+                st.session_state.itinerary = prev
+            else:
+                st.session_state.itinerary = None
             st.rerun()
 
     st.divider()
 
-    # ── Actions ──
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("🗑️  Fresh", use_container_width=True):
-            ud["messages"] = []
-            ud["itinerary"] = None
-            ud["preferences"] = []
-            ud["history"] = []
-            st.rerun()
-    with col2:
-        if st.button("🚪 Logout", use_container_width=True):
-            st.session_state.authenticated = False
-            st.session_state.current_user = None
-            st.rerun()
+    # ── Logout ──
+    if st.button("🚪 Logout", use_container_width=True):
+        destroy_session()
+        for key in ["authenticated", "current_user", "active_convo_id", "messages", "itinerary", "preferences", "conversations_list"]:
+            if key in st.session_state:
+                del st.session_state[key]
+        st.rerun()
 
 
-# ──────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════
 # MAIN UI
-# ──────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════
 st.markdown('<p class="hero-title">Safarnama</p>', unsafe_allow_html=True)
-st.markdown(
-    '<p class="hero-sub">Plan stunning trips through conversation — powered by AI ✨</p>',
-    unsafe_allow_html=True,
-)
+st.markdown('<p class="hero-sub">Plan stunning trips through conversation — powered by AI ✨</p>', unsafe_allow_html=True)
 
-# ── Map + Itinerary tabs ──
-if ud["itinerary"]:
+# Map + Itinerary tabs
+if st.session_state.itinerary:
     map_tab, plan_tab = st.tabs(["🗺️ Map", "📋 Itinerary"])
     with map_tab:
-        render_map(ud["itinerary"])
+        render_map(st.session_state.itinerary)
     with plan_tab:
-        render_itinerary(ud["itinerary"])
+        render_itinerary(st.session_state.itinerary)
 
-# ── Chat history ──
-for msg in ud["messages"]:
+# Chat messages
+for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-# ── Chat input ──
+# Chat input
 if user_input := st.chat_input("Where would you like to go? ✈️"):
-    # Show user message
-    ud["messages"].append({"role": "user", "content": user_input})
+    # Create conversation if needed
+    convo_id = st.session_state.active_convo_id
+    if not convo_id:
+        title = user_input[:50].strip() or "New Chat"
+        convo_id = db_create_conversation(username, title)
+        st.session_state.active_convo_id = convo_id
+
+    # Save & show user message
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    db_save_message(convo_id, "user", user_input)
     with st.chat_message("user"):
         st.markdown(user_input)
 
-    # ── Run the LangGraph agent ──
+    # Run agent
     with st.chat_message("assistant"):
         with st.spinner("🧠 Thinking…"):
-            result = run_agent(user_input, ud["preferences"], ud["itinerary"])
+            result = run_agent(user_input, st.session_state.preferences, st.session_state.itinerary)
 
         intent = result["intent"]
         reply = result["chat_reply"]
 
-        # ── Update preferences silently ──
+        # Update preferences
         new_prefs = result.get("new_preferences", [])
         if new_prefs:
-            existing = set(p.lower() for p in ud["preferences"])
+            existing = set(p.lower() for p in st.session_state.preferences)
             for p in new_prefs:
                 if p.lower() not in existing:
-                    ud["preferences"].append(p)
+                    st.session_state.preferences.append(p)
                     existing.add(p.lower())
+                    db_save_preference(username, p)
 
-        # ── Handle itinerary results ──
+        # Handle itinerary
         if intent == "plan":
             itinerary = result.get("itinerary_result")
             if itinerary and "itinerary" in itinerary:
-                if ud["itinerary"]:
-                    ud["history"].append(copy.deepcopy(ud["itinerary"]))
-                ud["itinerary"] = itinerary
+                db_save_itinerary(convo_id, itinerary)
+                st.session_state.itinerary = itinerary
                 st.markdown(reply)
             else:
                 st.warning(reply)
-
         elif intent == "modify":
             itinerary = result.get("itinerary_result")
             if result.get("error") == "no_existing_itinerary":
                 st.info(reply)
             elif itinerary and "itinerary" in itinerary:
-                ud["history"].append(copy.deepcopy(ud["itinerary"]))
-                ud["itinerary"] = itinerary
+                db_save_itinerary(convo_id, itinerary)
+                st.session_state.itinerary = itinerary
                 st.markdown(reply)
             else:
                 st.warning(reply)
-
-        else:  # chat
+        else:
             st.markdown(reply)
 
-    ud["messages"].append({"role": "assistant", "content": reply})
+    # Save assistant message
+    st.session_state.messages.append({"role": "assistant", "content": reply})
+    db_save_message(convo_id, "assistant", reply)
+    db_update_conversation(convo_id)
 
-    # Rerun for plan/modify to refresh map + itinerary tabs
     if intent in ("plan", "modify"):
         st.rerun()

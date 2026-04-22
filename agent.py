@@ -77,6 +77,11 @@ def _build_itinerary_system_prompt(preferences: list[str]) -> str:
         "You are Safarnama, an expert AI travel planner.\n"
         "When asked to plan a trip, respond with ONLY a valid JSON object – "
         "no extra text, no markdown fences, no explanation.\n\n"
+        "CRITICAL: You MUST provide accurate latitude and longitude for every "
+        "activity location. Use the REAL coordinates of each place. "
+        "For example, the Eiffel Tower is at lat 48.8584, lon 2.2945 (Paris, France), "
+        "NOT anywhere in the USA. Double-check that coordinates match the actual "
+        "geographic location of each landmark/place.\n\n"
         "JSON schema:\n"
         "{\n"
         '  "itinerary": [\n'
@@ -87,6 +92,8 @@ def _build_itinerary_system_prompt(preferences: list[str]) -> str:
         "        {\n"
         '          "time": "09:00 AM",\n'
         '          "location_name": "Exact place name, City",\n'
+        '          "latitude": 48.8584,\n'
+        '          "longitude": 2.2945,\n'
         '          "description": "Brief activity description",\n'
         '          "cost_estimate": "$0 - $10"\n'
         "        }\n"
@@ -103,6 +110,9 @@ REPLAN_SYSTEM_PROMPT = (
     "You are Safarnama, an expert AI travel planner.\n"
     "You will be given an existing itinerary as JSON and a user request to modify it.\n"
     "Apply ONLY the requested changes. Keep everything else identical.\n"
+    "CRITICAL: Every activity MUST include accurate 'latitude' and 'longitude' fields "
+    "with the REAL geographic coordinates of each place. Verify coordinates are correct "
+    "for the actual city/country of the destination.\n"
     "Return ONLY the complete updated JSON (same schema) – no extra text, "
     "no markdown fences."
 )
