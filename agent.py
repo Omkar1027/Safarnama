@@ -1,15 +1,22 @@
 """
-Safarnama – Multi-Agent LangGraph System
+Safarnama – Multi-Agent LangGraph System (RAG-Enhanced)
 Supervisor + 6 specialist agents:
   supervisor, planner, modifier, budget, foodie, hotels, tips, chat
+
+RAG Integration:
+  - planner and foodie agents retrieve relevant data from Supabase vector tables
+  - Embeddings generated via Hugging Face Inference API (all-MiniLM-L6-v2)
+  - Cosine similarity search via Supabase RPC functions
 """
 import json
 import re
 from typing import List, Optional, TypedDict
 
+import requests
 import streamlit as st
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
+from supabase import create_client, Client
 
 
 # ──────────────────────────────────────────────────────────────
@@ -25,6 +32,7 @@ class AgentState(TypedDict):
     itinerary_result: Optional[dict]
     chat_reply: str
     error: Optional[str]
+    rag_context_docs: Optional[List[dict]]  # RAG: retrieved docs for UI display
 
 
 # ──────────────────────────────────────────────────────────────
@@ -51,6 +59,135 @@ def _get_llm(temperature: float = 0.4) -> ChatGroq:
         model="llama-3.3-70b-versatile",
         api_key=st.secrets["GROQ_API_KEY"],
         temperature=temperature,
+    )
+
+
+# ──────────────────────────────────────────────────────────────
+# SUPABASE CLIENT (for RAG retrieval)
+# ──────────────────────────────────────────────────────────────
+def _get_supabase() -> Client:
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+
+
+# ──────────────────────────────────────────────────────────────
+# RAG: EMBEDDING VIA HUGGING FACE INFERENCE API
+# Uses huggingface_hub InferenceClient (recommended approach).
+# Requires HF_API_TOKEN in secrets with "Inference API" permission.
+# ──────────────────────────────────────────────────────────────
+HF_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def _get_query_embedding(text: str) -> list[float] | None:
+    """Generate a 384-dim embedding using the HF Inference API."""
+    try:
+        from huggingface_hub import InferenceClient
+        client = InferenceClient(token=st.secrets["HF_API_TOKEN"])
+        result = client.feature_extraction(text, model=HF_EMBEDDING_MODEL)
+        # Result is typically numpy array or nested list
+        import numpy as np
+        arr = np.array(result).flatten().tolist()
+        if len(arr) == 384:
+            return arr
+        # If shape is (1, N, 384) — take mean pooling
+        arr_np = np.array(result)
+        if arr_np.ndim == 3:
+            return arr_np.mean(axis=1).flatten().tolist()[:384]
+        return arr[:384]
+    except Exception as e:
+        print(f"[RAG] HF Embedding error: {e}")
+        # Fallback: try direct requests to the inference API
+        try:
+            resp = requests.post(
+                f"https://api-inference.huggingface.co/models/{HF_EMBEDDING_MODEL}",
+                headers={"Authorization": f"Bearer {st.secrets['HF_API_TOKEN']}"},
+                json={"inputs": text, "options": {"wait_for_model": True}},
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                embedding = resp.json()
+                if isinstance(embedding, list) and len(embedding) > 0:
+                    if isinstance(embedding[0], list):
+                        return embedding[0]
+                    return embedding
+        except Exception as e2:
+            print(f"[RAG] Fallback embedding error: {e2}")
+    return None
+
+
+# ──────────────────────────────────────────────────────────────
+# RAG: RETRIEVAL FROM SUPABASE VECTOR TABLES
+# ──────────────────────────────────────────────────────────────
+def _retrieve_destinations(query: str, top_k: int = 5) -> list[dict]:
+    """Retrieve the most relevant destinations for a user query."""
+    embedding = _get_query_embedding(query)
+    if not embedding:
+        return []
+    try:
+        sb = _get_supabase()
+        result = sb.rpc("match_destinations", {
+            "query_embedding": embedding,
+            "match_threshold": 0.15,
+            "match_count": top_k,
+        }).execute()
+        return result.data or []
+    except Exception as e:
+        print(f"[RAG] Destination retrieval error: {e}")
+        return []
+
+
+def _retrieve_local_food(query: str, top_k: int = 5) -> list[dict]:
+    """Retrieve the most relevant food items for a user query."""
+    embedding = _get_query_embedding(query)
+    if not embedding:
+        return []
+    try:
+        sb = _get_supabase()
+        result = sb.rpc("match_local_food", {
+            "query_embedding": embedding,
+            "match_threshold": 0.15,
+            "match_count": top_k,
+        }).execute()
+        return result.data or []
+    except Exception as e:
+        print(f"[RAG] Food retrieval error: {e}")
+        return []
+
+
+def _format_destination_context(docs: list[dict]) -> str:
+    """Format retrieved destinations into a context block for the LLM."""
+    if not docs:
+        return ""
+    lines = []
+    for d in docs:
+        lines.append(
+            f"- {d.get('name', '?')} ({d.get('city', '?')}, {d.get('state', '?')}): "
+            f"{d.get('type', '?')}, {d.get('significance', '?')} significance, "
+            f"Rating: {d.get('google_rating', 'N/A')}/5, "
+            f"Entry: ₹{d.get('entrance_fee', 'N/A')}, "
+            f"Best time: {d.get('best_time', 'N/A')}"
+        )
+    return (
+        "\n\n── KNOWLEDGE BASE (real destination data from our database) ──\n"
+        + "\n".join(lines)
+        + "\n── Use this data to provide accurate, specific recommendations. ──"
+    )
+
+
+def _format_food_context(docs: list[dict]) -> str:
+    """Format retrieved food items into a context block for the LLM."""
+    if not docs:
+        return ""
+    lines = []
+    for d in docs:
+        lines.append(
+            f"- {d.get('name', '?')} ({d.get('diet', '?')}, {d.get('flavor_profile', '?')}): "
+            f"{d.get('course', '?')} from {d.get('state', '?')} ({d.get('region', '?')} India). "
+            f"Ingredients: {d.get('ingredients', 'N/A')}"
+        )
+    return (
+        "\n\n── KNOWLEDGE BASE (real Indian food data from our database) ──\n"
+        + "\n".join(lines)
+        + "\n── Use this data to provide authentic, specific food recommendations. ──"
     )
 
 
@@ -125,9 +262,9 @@ def preference_extractor_node(state: AgentState) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 3 – PLANNER AGENT
+# NODE 3 – PLANNER AGENT (RAG-Enhanced)
 # ══════════════════════════════════════════════════════════════
-def _itinerary_system_prompt(preferences: list) -> str:
+def _itinerary_system_prompt(preferences: list, rag_context: str = "") -> str:
     pref_block = ""
     if preferences:
         pref_block = "\n\nUser preferences – incorporate naturally:\n- " + "\n- ".join(preferences)
@@ -145,6 +282,7 @@ def _itinerary_system_prompt(preferences: list) -> str:
         '"latitude": 0.0, "longitude": 0.0, '
         '"description": "...", "cost_estimate": "₹100–₹500"}]}]}'
         + pref_block
+        + rag_context
     )
 
 
@@ -155,9 +293,14 @@ def planner_node(state: AgentState) -> dict:
         if p.lower() not in seen:
             all_prefs.append(p)
             seen.add(p.lower())
+
+    # ── RAG: Retrieve relevant destinations ──
+    rag_docs = _retrieve_destinations(state["user_message"], top_k=8)
+    rag_context = _format_destination_context(rag_docs)
+
     llm = _get_llm(temperature=0.5)
     response = llm.invoke([
-        {"role": "system", "content": _itinerary_system_prompt(all_prefs)},
+        {"role": "system", "content": _itinerary_system_prompt(all_prefs, rag_context)},
         {"role": "user", "content": state["user_message"]},
     ])
     result = extract_json(response.content)
@@ -169,10 +312,12 @@ def planner_node(state: AgentState) -> dict:
                 "Check the **Itinerary** and **Map** tabs above. "
                 "Feel free to ask me to tweak anything."
             ),
+            "rag_context_docs": rag_docs,
         }
     return {
         "itinerary_result": None,
         "chat_reply": "I couldn't generate an itinerary. Could you rephrase with a destination and number of days?",
+        "rag_context_docs": rag_docs,
     }
 
 
@@ -240,9 +385,13 @@ def budget_node(state: AgentState) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 6 – FOODIE AGENT
+# NODE 6 – FOODIE AGENT (RAG-Enhanced)
 # ══════════════════════════════════════════════════════════════
 def foodie_node(state: AgentState) -> dict:
+    # ── RAG: Retrieve relevant food data ──
+    rag_docs = _retrieve_local_food(state["user_message"], top_k=8)
+    rag_context = _format_food_context(rag_docs)
+
     system = (
         "You are Safarnama's Food & Dining Expert for Indian travellers.\n"
         "Give vivid, specific food recommendations with a focus on regional Indian cuisine.\n"
@@ -251,10 +400,11 @@ def foodie_node(state: AgentState) -> dict:
         "and approximate prices in ₹ (e.g. ₹50 for street food, ₹200–₹500 for a thali).\n"
         "Mention popular Indian food apps (Zomato, Swiggy) for delivery if relevant.\n"
         "Use emojis and markdown to make it visually engaging."
+        + rag_context
     )
     llm = _get_llm(temperature=0.6)
     response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
-    return {"chat_reply": response.content}
+    return {"chat_reply": response.content, "rag_context_docs": rag_docs}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -306,7 +456,7 @@ def chat_node(state: AgentState) -> dict:
     system = (
         "You are Safarnama, a friendly AI travel assistant built for Indian travellers. "
         "Respond naturally and helpfully to general travel questions and conversation. "
-        "Use Indian context by default: mention Indian destinations, Indian Rupees (\u20b9), "
+        "Use Indian context by default: mention Indian destinations, Indian Rupees (₹), "
         "IRCTC, Indian seasons, and culturally relevant advice. "
         "Keep responses concise and engaging."
     )
@@ -386,5 +536,6 @@ def run_agent(
         "itinerary_result": None,
         "chat_reply": "",
         "error": None,
+        "rag_context_docs": None,
     }
     return travel_agent.invoke(initial_state)

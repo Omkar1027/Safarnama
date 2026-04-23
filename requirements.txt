@@ -5,3 +5,6 @@ langgraph
 geopy
 folium
 supabase
+requests
+pandas
+sentence-transformers

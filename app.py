@@ -588,6 +588,34 @@ if user_input := st.chat_input("Where would you like to go? ✈️  (or type @ag
 
         st.markdown(full_reply)
 
+        # ── RAG: Show retrieved context for demo/transparency ──
+        rag_docs = result.get("rag_context_docs") or []
+        if rag_docs:
+            with st.expander(f"🔍 **Retrieved from Vector Database** ({len(rag_docs)} documents)", expanded=False):
+                st.caption("These documents were retrieved via cosine similarity search (pgvector) and injected into the LLM prompt:")
+                for i, doc in enumerate(rag_docs):
+                    sim = doc.get("similarity", 0)
+                    name = doc.get("name", "Unknown")
+                    # Determine if destination or food
+                    if "city" in doc:
+                        # Destination doc
+                        st.markdown(
+                            f"**{i+1}. {name}** — {doc.get('city', '')}, {doc.get('state', '')}  \n"
+                            f"📍 Type: `{doc.get('type', 'N/A')}` · Significance: `{doc.get('significance', 'N/A')}`  \n"
+                            f"⭐ Rating: `{doc.get('google_rating', 'N/A')}` · Entry: `₹{doc.get('entrance_fee', 'N/A')}`  \n"
+                            f"🎯 Similarity: `{sim:.3f}`"
+                        )
+                    else:
+                        # Food doc
+                        st.markdown(
+                            f"**{i+1}. {name}** — {doc.get('state', '')}, {doc.get('region', '')} India  \n"
+                            f"🍽️ Diet: `{doc.get('diet', 'N/A')}` · Course: `{doc.get('course', 'N/A')}` · Flavor: `{doc.get('flavor_profile', 'N/A')}`  \n"
+                            f"🧾 Ingredients: _{doc.get('ingredients', 'N/A')}_  \n"
+                            f"🎯 Similarity: `{sim:.3f}`"
+                        )
+                    if i < len(rag_docs) - 1:
+                        st.divider()
+
     # Clear agent override after use
     st.session_state.agent_override = ""
 

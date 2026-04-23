@@ -1,13 +1,15 @@
-# 🧳 Safarnama — AI-Powered Travel Planner
+# 🧳 Safarnama — AI-Powered Travel Planner (RAG-Enhanced)
 
 > *Safarnama* (सफ़रनामा) — Urdu/Hindi for "travel journal" or "travelogue".  
-> Plan stunning trips through conversation, powered by a multi-agent AI system.
+> Plan stunning trips through conversation, powered by a multi-agent AI system with **Retrieval-Augmented Generation (RAG)**.
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://www.python.org/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.x-FF4B4B?logo=streamlit)](https://streamlit.io/)
 [![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-green)](https://github.com/langchain-ai/langgraph)
 [![Groq](https://img.shields.io/badge/LLM-Llama%203.3%2070B%20via%20Groq-orange)](https://groq.com/)
 [![Supabase](https://img.shields.io/badge/Database-Supabase-3ECF8E?logo=supabase)](https://supabase.com/)
+[![pgvector](https://img.shields.io/badge/Vector%20DB-pgvector-4169E1?logo=postgresql)](https://github.com/pgvector/pgvector)
+[![HuggingFace](https://img.shields.io/badge/Embeddings-HuggingFace-FFD21E?logo=huggingface)](https://huggingface.co/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
@@ -18,6 +20,7 @@
 - [Live Demo](#-live-demo)
 - [Architecture](#-architecture)
 - [Features](#-features)
+- [RAG System](#-rag-system)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
 - [Getting Started](#-getting-started)
@@ -25,6 +28,7 @@
   - [Installation](#installation)
   - [Environment Setup](#environment-setup)
   - [Database Setup](#database-setup)
+  - [Vector Database & Data Ingestion](#vector-database--data-ingestion)
   - [Running the App](#running-the-app)
 - [Configuration](#-configuration)
 - [Agent System Deep Dive](#-agent-system-deep-dive)
@@ -37,9 +41,9 @@
 
 ## 🌍 Overview
 
-**Safarnama** is a full-stack, conversational AI travel planner built with **Streamlit** and a **LangGraph multi-agent system**. It allows users to plan complete trips simply by chatting — the app understands their intent, routes the request to the correct specialist AI agent, generates a structured itinerary, visualises it on an interactive map, and persists everything to a cloud database.
+**Safarnama** is a full-stack, conversational AI travel planner built with **Streamlit** and a **LangGraph multi-agent system**, enhanced with **Retrieval-Augmented Generation (RAG)**. It allows users to plan complete trips simply by chatting — the app understands their intent, routes the request to the correct specialist AI agent, retrieves relevant real-world data from a **pgvector** database, and generates a grounded, structured itinerary visualised on an interactive map.
 
-Designed specifically for **Indian travellers**, it uses Indian Rupees (₹), recommends IRCTC trains, local dhabas, auto-rickshaws, and culturally relevant destinations throughout all responses.
+Designed specifically for **Indian travellers**, it uses Indian Rupees (₹), recommends IRCTC trains, local dhabas, auto-rickshaws, and culturally relevant destinations throughout all responses. The RAG pipeline ensures responses are grounded in **real destination data** (325 places) and **regional food data** (255 dishes).
 
 ---
 
@@ -59,6 +63,7 @@ User (Browser)
 ┌─────────────────────────────────────────────────┐
 │              Streamlit Frontend (app.py)         │
 │  Auth │ Chat UI │ Itinerary Viewer │ Folium Map  │
+│  RAG Context Viewer (Retrieved from Vector DB)  │
 └────────────────────┬────────────────────────────┘
                      │ run_agent()
                      ▼
@@ -74,20 +79,27 @@ User (Browser)
 │  │         Specialist Agents               │    │
 │  │  🗺️ Planner │ ✏️ Modify │ 💰 Budget     │    │
 │  │  🍜 Foodie  │ 🏨 Hotels │ 💡 Tips       │    │
-│  └─────────────────────────────────────────┘    │
+│  └──────┬──────────────┬──────────────────┘    │
+│         │              │                       │
+│         ▼              ▼                       │
+│  ┌─────────────────────────────────────────┐   │
+│  │     RAG Retrieval Pipeline              │   │
+│  │  HF Inference API → query embedding     │   │
+│  │  Supabase RPC → cosine similarity search│   │
+│  │  Context injection → LLM system prompt  │   │
+│  └─────────────────────────────────────────┘   │
 └────────────────────┬────────────────────────────┘
                      │
-           ┌─────────┴──────────┐
-           │                    │
-           ▼                    ▼
-  ┌────────────────┐   ┌──────────────────┐
-  │  Groq Cloud    │   │  Supabase (PG)   │
-  │ Llama-3.3-70b  │   │  users, sessions │
-  └────────────────┘   │  conversations   │
-                       │  messages        │
-                       │  itineraries     │
-                       │  preferences     │
-                       └──────────────────┘
+        ┌────────────┼────────────────┐
+        │            │                │
+        ▼            ▼                ▼
+┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+│ Groq Cloud   │ │ Supabase PG  │ │ HuggingFace  │
+│ Llama-3.3-70b│ │ pgvector     │ │ Inference API│
+└──────────────┘ │ destinations │ │ all-MiniLM   │
+                 │ local_food   │ │ -L6-v2       │
+                 │ users, etc.  │ └──────────────┘
+                 └──────────────┘
 ```
 
 ---
@@ -102,10 +114,10 @@ User (Browser)
 ### 🤖 Multi-Agent AI System (LangGraph)
 | Agent | Trigger | Capability |
 |---|---|---|
-| 🗺️ **Planner** | `@planner` or "plan a trip to…" | Generates a full multi-day JSON itinerary with accurate GPS coordinates and cost estimates in ₹ |
+| 🗺️ **Planner** | `@planner` or "plan a trip to…" | **RAG-enhanced** — retrieves real destination data (ratings, fees, best times) then generates a full multi-day JSON itinerary with accurate GPS coordinates and cost estimates in ₹ |
 | ✏️ **Modify** | `@modify` or "change the itinerary…" | Surgically edits the existing itinerary while preserving unchanged days |
 | 💰 **Budget** | `@budget` or "how much will it cost?" | Detailed cost breakdown: flights, trains, hotels, food, transport — all in ₹ |
-| 🍜 **Foodie** | `@foodie` or "what should I eat in…" | Regional cuisine, must-try dishes, dhabas, street food, prices in ₹ |
+| 🍜 **Foodie** | `@foodie` or "what should I eat in…" | **RAG-enhanced** — retrieves real Indian food data (ingredients, regions, diet type) for authentic cuisine recommendations |
 | 🏨 **Hotels** | `@hotels` or "where should I stay?" | Tiered hotel picks (Luxury / Mid-range / Budget) with Indian-specific options (OYO, dharamshalas, govt bungalows) |
 | 💡 **Tips** | `@tips` or "what should I know about…" | Visa, safety, weather, local customs, UPI payments, useful Indian apps |
 | 💬 **Chat** | Anything else | Friendly general travel conversation with Indian context |
@@ -145,6 +157,63 @@ User (Browser)
 - Users can also type `@planner`, `@budget`, etc. directly in the chat box to invoke an agent without clicking.
 - The active agent is highlighted with a ✓ indicator; sending the message auto-clears the override.
 
+### 🔍 RAG Context Viewer
+- After every RAG-enhanced response (planner/foodie), a collapsible **"🔍 Retrieved from Vector Database"** panel shows exactly which documents were retrieved.
+- Each document displays: name, metadata, and **cosine similarity score** — making the pipeline fully transparent.
+
+---
+
+## 🧠 RAG System
+
+Safarnama uses **Retrieval-Augmented Generation** to ground LLM responses in real-world data:
+
+```
+User Query
+    │
+    ▼
+┌──────────────────────────┐
+│ HuggingFace Inference API│  ← Generates 384-dim embedding
+│ all-MiniLM-L6-v2         │     from user's natural language query
+└────────────┬─────────────┘
+             │ query vector
+             ▼
+┌──────────────────────────┐
+│ Supabase pgvector        │  ← Cosine similarity search
+│ match_destinations() RPC │     returns top-K nearest documents
+│ match_local_food() RPC   │
+└────────────┬─────────────┘
+             │ retrieved docs
+             ▼
+┌──────────────────────────┐
+│ LLM System Prompt        │  ← Retrieved data injected as
+│ + KNOWLEDGE BASE context │     "KNOWLEDGE BASE" block
+│ Llama 3.3 70B (Groq)     │
+└────────────┬─────────────┘
+             │
+             ▼
+        Grounded Response
+```
+
+### Datasets
+
+| Dataset | Table | Rows | Source |
+|---|---|---|---|
+| `Top Indian Places to Visit.csv` | `destinations` | **325** | Indian tourist destinations with ratings, fees, types, zones |
+| `Ifood_new.csv` | `local_food` | **255** | Indian dishes with ingredients, diet type, region, flavor profile |
+
+### Embedding Model
+
+- **Model:** [`sentence-transformers/all-MiniLM-L6-v2`](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+- **Dimension:** 384
+- **Ingestion:** Local via `sentence-transformers` (one-time)
+- **Runtime:** HuggingFace Inference API (lightweight, no local model needed)
+
+### Vector Search
+
+- **Extension:** pgvector (Supabase)
+- **Index:** IVFFlat with `vector_cosine_ops`
+- **RPC Functions:** `match_destinations()` and `match_local_food()` — configurable threshold and result count
+
 ---
 
 ## 🛠️ Tech Stack
@@ -155,6 +224,8 @@ User (Browser)
 | **LLM** | [Llama 3.3 70B Versatile](https://groq.com/) via Groq Cloud |
 | **Agent Orchestration** | [LangGraph](https://github.com/langchain-ai/langgraph) + [LangChain-Groq](https://github.com/langchain-ai/langchain) |
 | **Database** | [Supabase](https://supabase.com/) (PostgreSQL) |
+| **Vector DB** | [pgvector](https://github.com/pgvector/pgvector) on Supabase — cosine similarity search |
+| **Embeddings** | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) (384-dim) via HuggingFace Inference API |
 | **Maps** | [Folium](https://python-visualization.github.io/folium/) + [OpenStreetMap](https://www.openstreetmap.org/) |
 | **Geocoding** | [Geopy / Nominatim](https://geopy.readthedocs.io/) |
 | **Styling** | Custom CSS with Inter font, gradient UI, glassmorphism sidebar |
@@ -171,24 +242,33 @@ Safarnama/
 │   ├── Sidebar             # Chat history, preferences, undo, logout
 │   ├── Main UI             # Hero section, map/itinerary tabs, chat interface
 │   ├── Agent picker        # @mention buttons + chat input
+│   ├── RAG Context Viewer  # "Retrieved from Vector Database" expander
 │   └── DB helpers          # All Supabase CRUD functions
 │
-├── agent.py                # LangGraph multi-agent system
-│   ├── AgentState          # TypedDict shared state definition
+├── agent.py                # LangGraph multi-agent system (RAG-enhanced)
+│   ├── AgentState          # TypedDict shared state (includes rag_context_docs)
 │   ├── AGENT_REGISTRY      # Agent metadata (icon, label, desc)
+│   ├── _get_query_embedding    # HF Inference API → 384-dim vector
+│   ├── _retrieve_destinations  # Supabase RPC cosine search
+│   ├── _retrieve_local_food    # Supabase RPC cosine search
 │   ├── supervisor_node     # Routes messages to the right agent
 │   ├── preference_extractor_node  # Silent background preference mining
-│   ├── planner_node        # Creates full itineraries (JSON)
+│   ├── planner_node        # Creates itineraries (RAG-enhanced)
 │   ├── modifier_node       # Edits existing itineraries
 │   ├── budget_node         # Cost breakdowns in ₹
-│   ├── foodie_node         # Food & dining recommendations
+│   ├── foodie_node         # Food recommendations (RAG-enhanced)
 │   ├── hotels_node         # Accommodation picks
 │   ├── tips_node           # Visa, safety, customs, weather
 │   ├── chat_node           # General travel conversation
 │   └── travel_agent        # Compiled LangGraph StateGraph
 │
-├── phase2_tables.sql       # Supabase SQL migration for all DB tables
+├── ingest_data.py          # One-time RAG data ingestion script
+├── vector_tables.sql       # pgvector tables & RPC functions
+├── phase2_tables.sql       # Core DB tables (users, sessions, etc.)
 ├── requirements.txt        # Python dependencies
+│
+├── Top Indian Places to Visit.csv  # Destination dataset (325 rows)
+├── Ifood_new.csv                   # Food dataset (255 rows)
 │
 └── .streamlit/
     └── secrets.toml        # API keys and credentials (never commit!)
@@ -238,6 +318,7 @@ Create `.streamlit/secrets.toml` with the following content:
 GROQ_API_KEY    = "gsk_your_groq_api_key_here"
 SUPABASE_URL    = "https://your-project-ref.supabase.co"
 SUPABASE_KEY    = "your_supabase_anon_key_here"
+HF_API_TOKEN    = "hf_your_huggingface_token_here"
 ```
 
 > ⚠️ **Never commit `secrets.toml` to version control.** It is already covered by `.gitignore` if configured correctly. Add it manually if needed: `echo ".streamlit/secrets.toml" >> .gitignore`
@@ -247,6 +328,7 @@ SUPABASE_KEY    = "your_supabase_anon_key_here"
 | `GROQ_API_KEY` | [Groq Console](https://console.groq.com/) → API Keys |
 | `SUPABASE_URL` | Supabase Dashboard → Project Settings → API → Project URL |
 | `SUPABASE_KEY` | Supabase Dashboard → Project Settings → API → `anon` public key |
+| `HF_API_TOKEN` | [HuggingFace](https://huggingface.co/settings/tokens) → Access Tokens → Fine-grained with "Inference API" permission |
 
 ### Database Setup
 
@@ -281,6 +363,30 @@ ALTER TABLE sessions DISABLE ROW LEVEL SECURITY;
 
 4. Then run the contents of **`phase2_tables.sql`** (conversations, messages, itineraries, preferences tables).
 
+### Vector Database & Data Ingestion
+
+1. Enable the **pgvector** extension in your Supabase project (Dashboard → Database → Extensions → search "vector" → Enable).
+
+2. Run the contents of **`vector_tables.sql`** in the SQL Editor. This creates:
+   - `destinations` table with `embedding VECTOR(384)`
+   - `local_food` table with `embedding VECTOR(384)`
+   - `match_destinations()` and `match_local_food()` RPC functions
+   - IVFFlat indexes for fast cosine similarity search
+
+3. Run the data ingestion script (one-time):
+
+```bash
+# This downloads the all-MiniLM-L6-v2 model (~90MB) on first run
+python ingest_data.py
+```
+
+This will:
+- Read `Top Indian Places to Visit.csv` (325 destinations) and `Ifood_new.csv` (255 food items)
+- Generate 384-dimensional embeddings for each row using `sentence-transformers`
+- Upload all data + embeddings to Supabase in batches
+
+> 💡 The ingestion script is a **one-time operation**. Re-run only if you update the CSV datasets.
+
 ### Running the App
 
 ```bash
@@ -300,6 +406,7 @@ All configuration is done via `.streamlit/secrets.toml`. No `.env` file is requi
 | `GROQ_API_KEY` | ✅ Yes | Groq API key for LLM inference |
 | `SUPABASE_URL` | ✅ Yes | Supabase project REST API URL |
 | `SUPABASE_KEY` | ✅ Yes | Supabase anon/public key |
+| `HF_API_TOKEN` | ✅ Yes | HuggingFace token with Inference API permissions (for RAG embeddings) |
 | `GOOGLE_MAPS_API_KEY` | ⚠️ Optional | Placeholder for future Google Maps integration |
 
 **LLM Model:** The app uses `llama-3.3-70b-versatile` via Groq. To switch models, change the `model` parameter in `agent.py → _get_llm()`.
@@ -339,6 +446,8 @@ User Message
 ## 🗄️ Database Schema
 
 ```
+── Core Tables ──
+
 users
 ├── id (PK)
 ├── username (UNIQUE)
@@ -375,6 +484,33 @@ preferences
 ├── username (FK → users)
 ├── preference (TEXT)
 └── UNIQUE(username, preference)  ← No duplicate preferences per user
+
+── Vector Tables (RAG) ──
+
+destinations                    ← 325 Indian tourist destinations
+├── id (PK)
+├── name, city, state, zone
+├── type, significance
+├── google_rating (REAL)
+├── entrance_fee, best_time
+├── content (TEXT)              ← Rich text chunk for embedding
+└── embedding VECTOR(384)       ← all-MiniLM-L6-v2 embedding
+
+local_food                      ← 255 Indian dishes
+├── id (PK)
+├── name, diet, flavor_profile
+├── course, state, region
+├── ingredients (TEXT)
+├── content (TEXT)              ← Rich text chunk for embedding
+└── embedding VECTOR(384)       ← all-MiniLM-L6-v2 embedding
+
+── RPC Functions ──
+
+match_destinations(query_embedding, match_threshold, match_count)
+  → Returns closest destinations by cosine similarity
+
+match_local_food(query_embedding, match_threshold, match_count)
+  → Returns closest food items by cosine similarity
 ```
 
 ---
