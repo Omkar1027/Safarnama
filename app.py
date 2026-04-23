@@ -558,11 +558,18 @@ if user_input := st.chat_input("Where would you like to go? ✈️  (or type @ag
     with st.chat_message("assistant"):
         spinner_label = f"🤖 {AGENT_REGISTRY[forced_agent]['label']} agent thinking…" if forced_agent and forced_agent in AGENT_REGISTRY else "🧠 Thinking…"
         with st.spinner(spinner_label):
+            # Build clean history: exclude the message we just appended (last one)
+            history_for_agent = [
+                {"role": m["role"], "content": m["content"]}
+                for m in st.session_state.messages[:-1]  # all but current user msg
+                if m["role"] in ("user", "assistant")
+            ]
             result = run_agent(
                 user_input,
                 st.session_state.preferences,
                 st.session_state.itinerary,
                 forced_agent=forced_agent,
+                chat_history=history_for_agent,
             )
 
         active_agent = result.get("active_agent", "")
@@ -591,30 +598,76 @@ if user_input := st.chat_input("Where would you like to go? ✈️  (or type @ag
         # ── RAG: Show retrieved context for demo/transparency ──
         rag_docs = result.get("rag_context_docs") or []
         if rag_docs:
-            with st.expander(f"🔍 **Retrieved from Vector Database** ({len(rag_docs)} documents)", expanded=False):
-                st.caption("These documents were retrieved via cosine similarity search (pgvector) and injected into the LLM prompt:")
+            is_food = all("city" not in doc for doc in rag_docs)
+            table_name = "local_food" if is_food else "destinations"
+            with st.expander(f"🔍 **RAG: Retrieved from `{table_name}` table** ({len(rag_docs)} docs · pgvector cosine search)", expanded=False):
+
+                # Pipeline explanation banner
+                st.markdown("""
+<div style='background:linear-gradient(135deg,#1a1a2e,#16213e);border-radius:10px;padding:12px 16px;margin-bottom:12px;border:1px solid #0f3460;font-size:0.82rem;color:#a0aec0;'>
+<b style='color:#e2e8f0;'>&#9881; How this works:</b><br>
+<span style='color:#68d391;'>&#9312; Your query</span>
+&#8594; <span style='color:#63b3ed;'>HuggingFace <code>all-MiniLM-L6-v2</code></span> converts to <b>384-dim vector</b>
+&#8594; <span style='color:#f6ad55;'>Supabase <code>pgvector</code></span> computes <b>cosine similarity</b> vs every stored embedding
+&#8594; Top matches injected into LLM prompt
+</div>
+""", unsafe_allow_html=True)
+
                 for i, doc in enumerate(rag_docs):
                     sim = doc.get("similarity", 0)
                     name = doc.get("name", "Unknown")
-                    # Determine if destination or food
-                    if "city" in doc:
-                        # Destination doc
-                        st.markdown(
-                            f"**{i+1}. {name}** — {doc.get('city', '')}, {doc.get('state', '')}  \n"
-                            f"📍 Type: `{doc.get('type', 'N/A')}` · Significance: `{doc.get('significance', 'N/A')}`  \n"
-                            f"⭐ Rating: `{doc.get('google_rating', 'N/A')}` · Entry: `₹{doc.get('entrance_fee', 'N/A')}`  \n"
-                            f"🎯 Similarity: `{sim:.3f}`"
-                        )
+
+                    # Color-code by similarity strength
+                    if sim >= 0.45:
+                        bar_color = "#68d391"
+                        badge = "🟢 Strong match"
+                    elif sim >= 0.30:
+                        bar_color = "#f6ad55"
+                        badge = "🟡 Moderate match"
                     else:
-                        # Food doc
-                        st.markdown(
-                            f"**{i+1}. {name}** — {doc.get('state', '')}, {doc.get('region', '')} India  \n"
-                            f"🍽️ Diet: `{doc.get('diet', 'N/A')}` · Course: `{doc.get('course', 'N/A')}` · Flavor: `{doc.get('flavor_profile', 'N/A')}`  \n"
-                            f"🧾 Ingredients: _{doc.get('ingredients', 'N/A')}_  \n"
-                            f"🎯 Similarity: `{sim:.3f}`"
+                        bar_color = "#fc8181"
+                        badge = "🔴 Weak match"
+
+                    pct = int(sim * 100)
+
+                    if "city" in doc:
+                        meta_line = (
+                            f"📍 `{doc.get('type','N/A')}` · "
+                            f"⭐ `{doc.get('google_rating','N/A')}` · "
+                            f"🎟️ Entry `₹{doc.get('entrance_fee','N/A')}` · "
+                            f"{doc.get('city','')}, {doc.get('state','')}"
                         )
+                        ingredients = None
+                    else:
+                        meta_line = (
+                            f"🍽️ `{doc.get('diet','N/A')}` · "
+                            f"Course `{doc.get('course','N/A')}` · "
+                            f"Flavor `{doc.get('flavor_profile','N/A')}` · "
+                            f"{doc.get('state','')}, {doc.get('region','')} India"
+                        )
+                        ingredients = doc.get("ingredients", "")
+
+                    st.markdown(f"**{i+1}. {name}** &nbsp;&nbsp; {badge}", unsafe_allow_html=True)
+                    st.markdown(meta_line)
+
+                    # Visual progress bar for similarity
+                    st.markdown(f"""
+<div style='margin:4px 0 2px 0;font-size:0.78rem;color:#a0aec0;'>
+  Cosine Similarity &nbsp;
+  <span style='color:{bar_color};font-weight:700;font-size:0.9rem;'>{sim:.3f}</span>
+  &nbsp;({pct}%)
+</div>
+<div style='background:#2d3748;border-radius:6px;height:10px;width:100%;'>
+  <div style='background:{bar_color};width:{pct}%;height:10px;border-radius:6px;'></div>
+</div>
+""", unsafe_allow_html=True)
+
+                    if ingredients:
+                        st.caption(f"🧾 {ingredients}")
+
                     if i < len(rag_docs) - 1:
                         st.divider()
+
 
     # Clear agent override after use
     st.session_state.agent_override = ""

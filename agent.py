@@ -33,6 +33,7 @@ class AgentState(TypedDict):
     chat_reply: str
     error: Optional[str]
     rag_context_docs: Optional[List[dict]]  # RAG: retrieved docs for UI display
+    chat_history: List[dict]    # [{"role": "user/assistant", "content": "..."}]
 
 
 # ──────────────────────────────────────────────────────────────
@@ -298,11 +299,18 @@ def planner_node(state: AgentState) -> dict:
     rag_docs = _retrieve_destinations(state["user_message"], top_k=8)
     rag_context = _format_destination_context(rag_docs)
 
-    llm = _get_llm(temperature=0.5)
-    response = llm.invoke([
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    messages = [
         {"role": "system", "content": _itinerary_system_prompt(all_prefs, rag_context)},
+        *history,
         {"role": "user", "content": state["user_message"]},
-    ])
+    ]
+
+    llm = _get_llm(temperature=0.5)
+    response = llm.invoke(messages)
     result = extract_json(response.content)
     if result and "itinerary" in result:
         return {
@@ -348,7 +356,15 @@ def modifier_node(state: AgentState) -> dict:
         "Return ONLY the complete updated JSON (same schema) – no extra text, no markdown fences."
     )
     llm = _get_llm(temperature=0.3)
-    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": user_msg}])
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    response = llm.invoke([
+        {"role": "system", "content": system},
+        *history,
+        {"role": "user", "content": user_msg},
+    ])
     result = extract_json(response.content)
     if result and "itinerary" in result:
         return {
@@ -380,7 +396,15 @@ def budget_node(state: AgentState) -> dict:
         days = len(state["existing_itinerary"].get("itinerary", []))
         msg += f"\n\n(Context: the user has a {days}-day itinerary planned)"
     llm = _get_llm(temperature=0.4)
-    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": msg}])
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    response = llm.invoke([
+        {"role": "system", "content": system},
+        *history,
+        {"role": "user", "content": msg},
+    ])
     return {"chat_reply": response.content}
 
 
@@ -403,7 +427,15 @@ def foodie_node(state: AgentState) -> dict:
         + rag_context
     )
     llm = _get_llm(temperature=0.6)
-    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    response = llm.invoke([
+        {"role": "system", "content": system},
+        *history,
+        {"role": "user", "content": state["user_message"]},
+    ])
     return {"chat_reply": response.content, "rag_context_docs": rag_docs}
 
 
@@ -421,7 +453,15 @@ def hotels_node(state: AgentState) -> dict:
         "Include neighbourhood tips and proximity to major attractions. Use markdown formatting."
     )
     llm = _get_llm(temperature=0.4)
-    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    response = llm.invoke([
+        {"role": "system", "content": system},
+        *history,
+        {"role": "user", "content": state["user_message"]},
+    ])
     return {"chat_reply": response.content}
 
 
@@ -445,7 +485,15 @@ def tips_node(state: AgentState) -> dict:
         "Be honest about challenges. Use markdown with clear sections."
     )
     llm = _get_llm(temperature=0.4)
-    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    response = llm.invoke([
+        {"role": "system", "content": system},
+        *history,
+        {"role": "user", "content": state["user_message"]},
+    ])
     return {"chat_reply": response.content}
 
 
@@ -461,7 +509,15 @@ def chat_node(state: AgentState) -> dict:
         "Keep responses concise and engaging."
     )
     llm = _get_llm(temperature=0.6)
-    response = llm.invoke([{"role": "system", "content": system}, {"role": "user", "content": state["user_message"]}])
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])
+    ]
+    response = llm.invoke([
+        {"role": "system", "content": system},
+        *history,
+        {"role": "user", "content": state["user_message"]},
+    ])
     return {"chat_reply": response.content}
 
 
@@ -524,8 +580,13 @@ def run_agent(
     preferences: list,
     existing_itinerary: dict | None,
     forced_agent: str = "",
+    chat_history: list | None = None,
 ) -> AgentState:
-    """Run the travel agent graph. Pass forced_agent to bypass the supervisor."""
+    """Run the travel agent graph. Pass forced_agent to bypass the supervisor.
+    chat_history: list of {"role": "user"|"assistant", "content": str} for memory.
+    """
+    # Keep last 10 exchanges (20 messages) to avoid token limits
+    history = (chat_history or [])[-20:]
     initial_state: AgentState = {
         "user_message": user_message,
         "forced_agent": forced_agent,
@@ -537,5 +598,6 @@ def run_agent(
         "chat_reply": "",
         "error": None,
         "rag_context_docs": None,
+        "chat_history": history,
     }
     return travel_agent.invoke(initial_state)
