@@ -1,5 +1,5 @@
 """
-Safarnama – AI-Powered Travel Planner
+NayePankh Campaign Planner
 Streamlit app with Supabase persistence, chat history, and interactive maps.
 """
 
@@ -21,7 +21,7 @@ from supabase import create_client, Client
 from agent import run_agent, AGENT_REGISTRY, ITINERARY_AGENTS
 
 # ── PAGE CONFIG ──
-st.set_page_config(page_title="Safarnama – AI Travel Planner", page_icon="🧳", layout="wide")
+st.set_page_config(page_title="NayePankh Campaign Planner", page_icon="🌱", layout="wide")
 
 # ── SUPABASE CLIENT ──
 supabase_client: Client = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
@@ -75,7 +75,7 @@ details[data-testid="stExpander"]:hover { box-shadow: 0 0 18px rgba(102, 126, 23
 for key, default in [
     ("authenticated", False), ("current_user", None),
     ("active_convo_id", None), ("messages", []),
-    ("itinerary", None), ("preferences", []),
+    ("itinerary", None), ("preferences", {}),
     ("conversations_list", []),
     ("agent_override", ""),     # set when user clicks an agent pill
 ]:
@@ -250,8 +250,8 @@ def load_conversation_data(convo_id: int):
 # AUTH PAGE
 # ══════════════════════════════════════════════════════════════
 if not st.session_state.authenticated:
-    st.markdown('<p class="auth-title">🧳 Safarnama</p>', unsafe_allow_html=True)
-    st.markdown('<p class="auth-sub">Your personal AI travel planner — sign in to get started</p>', unsafe_allow_html=True)
+    st.markdown('<p class="auth-title">🌱 NayePankh Hub</p>', unsafe_allow_html=True)
+    st.markdown('<p class="auth-sub">Your NGO onboarding & operations coordinator — sign in to get started</p>', unsafe_allow_html=True)
     login_tab, signup_tab = st.tabs(["🔑 Log In", "✨ Sign Up"])
     with login_tab:
         with st.form("login_form"):
@@ -289,7 +289,18 @@ if not st.session_state.authenticated:
 username = st.session_state.current_user
 
 # Load preferences from DB
-st.session_state.preferences = db_load_preferences(username)
+raw_prefs = db_load_preferences(username)
+latest_ts = 0
+prefs_dict = {}
+for p in raw_prefs:
+    try:
+        obj = json.loads(p)
+        if isinstance(obj, dict) and obj.get("_ts", 0) >= latest_ts:
+            latest_ts = obj.get("_ts", 0)
+            prefs_dict = {k: v for k, v in obj.items() if k != "_ts"}
+    except:
+        pass
+st.session_state.preferences = prefs_dict
 
 # Load conversations list
 st.session_state.conversations_list = db_load_conversations(username)
@@ -303,7 +314,7 @@ if st.session_state.active_convo_id and not st.session_state.messages:
 @st.cache_data(show_spinner=False, ttl=3600)
 def geocode_location(location_name: str) -> tuple[float, float] | None:
     try:
-        geolocator = Nominatim(user_agent="safarnama-travel-app")
+        geolocator = Nominatim(user_agent="nayepankh-campaign-planner")
         loc = geolocator.geocode(location_name, timeout=5)
         if loc:
             return (loc.latitude, loc.longitude)
@@ -344,8 +355,8 @@ def render_itinerary(itinerary: dict):
         return
     for day in itinerary["itinerary"]:
         day_num = day.get("day_number", "?")
-        title = day.get("title", f"Day {day_num}")
-        with st.expander(f"📅  Day {day_num} — {title}", expanded=(day_num == 1)):
+        title = day.get("title", f"Week {day_num}")
+        with st.expander(f"📅  {title}", expanded=(day_num == 1)):
             for act in day.get("activities", []):
                 col1, col2 = st.columns([1, 4])
                 with col1:
@@ -381,7 +392,7 @@ def render_map(itinerary: dict):
             ci = (loc["day"] - 1) % len(day_colors) if isinstance(loc["day"], int) else 0
             color = day_colors[ci]
             days[loc["day"]].append(loc)
-            popup_html = f"<b>Stop {stop_number}</b> · Day {loc['day']} · {loc['time']}<br><span style='font-size:13px'>{loc['name']}</span>"
+            popup_html = f"<b>Milestone {stop_number}</b> · Week {loc['day']} · {loc['time']}<br><span style='font-size:13px'>{loc['name']}</span>"
             icon_html = f"""<div style="background:{color};color:white;width:28px;height:28px;border-radius:50%;
                 display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;
                 font-family:'Inter',sans-serif;border:2.5px solid white;box-shadow:0 2px 6px rgba(0,0,0,0.35);
@@ -410,7 +421,7 @@ def render_map(itinerary: dict):
 # SIDEBAR
 # ══════════════════════════════════════════════════════════════
 with st.sidebar:
-    st.markdown("## 🧳 Safarnama")
+    st.markdown("## 🌱 NayePankh Campaign Planner")
     st.caption(f"Logged in as **{username}**")
     st.divider()
 
@@ -446,13 +457,13 @@ with st.sidebar:
 
     st.divider()
 
-    # ── Learned Profile ──
-    st.markdown("### 🧠 Learned Profile")
+    # ── Live Campaign Brief ──
+    st.markdown("### 🧠 Live Campaign Brief")
     if st.session_state.preferences:
-        badges = "".join(f'<span class="pref-badge">{p}</span>' for p in st.session_state.preferences)
+        badges = "".join(f'<span class="pref-badge"><b>{k.replace("_", " ").title()}</b>: {v}</span>' for k, v in st.session_state.preferences.items())
         st.markdown(badges, unsafe_allow_html=True)
     else:
-        st.caption("No preferences detected yet. Start chatting!")
+        st.caption("No campaign details detected yet. Start chatting!")
 
     st.divider()
 
@@ -485,21 +496,30 @@ with st.sidebar:
 # ══════════════════════════════════════════════════════════════
 # MAIN UI
 # ══════════════════════════════════════════════════════════════
-st.markdown('<p class="hero-title">Safarnama</p>', unsafe_allow_html=True)
-st.markdown('<p class="hero-sub">Plan stunning trips through conversation — powered by AI ✨</p>', unsafe_allow_html=True)
+st.markdown('<p class="hero-title">NayePankh Campaign Planner</p>', unsafe_allow_html=True)
+st.markdown('<p class="hero-sub">Welcome team, plan campaigns, and coordinate NGO operations</p>', unsafe_allow_html=True)
 
 # Map + Itinerary tabs
 if st.session_state.itinerary:
-    map_tab, plan_tab = st.tabs(["🗺️ Map", "📋 Itinerary"])
+    map_tab, plan_tab = st.tabs(["📍 Campaign Map", "📋 Campaign Playbook"])
     with map_tab:
         render_map(st.session_state.itinerary)
     with plan_tab:
         render_itinerary(st.session_state.itinerary)
 
 # Chat messages
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
+if not st.session_state.messages:
+    welcome_msg = (
+        "Hello! Welcome to the **NayePankh Campaign Planner**!\n\n"
+        "I am your AI Co-pilot for NGO management. Share your raw ideas for social awareness or education drives.\n\n"
+        "To get started, describe your campaign idea (e.g., 'We want to do a winter clothes drive for 500 people with a ₹2000 budget in 4 weeks')."
+    )
+    with st.chat_message("assistant"):
+        st.markdown(welcome_msg)
+else:
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
 
 # ── Agent Picker (@ menu) ──────────────────────────────────────
 with st.container():
@@ -522,7 +542,7 @@ with st.container():
             st.rerun()
 
 # ── Chat input ────────────────────────────────────────────────
-if user_input := st.chat_input("Where would you like to go? ✈️  (or type @agentname)"):
+if user_input := st.chat_input("Describe your campaign idea (e.g., Winter clothes drive for 500 kids, ₹2000 budget)... or type @agentname"):
 
     # Detect @mention at the start of message (overrides button selection)
     forced_agent = st.session_state.agent_override
@@ -577,14 +597,13 @@ if user_input := st.chat_input("Where would you like to go? ✈️  (or type @ag
         full_reply = agent_label + reply
 
         # Update preferences silently
-        new_prefs = result.get("new_preferences", [])
-        if new_prefs:
-            existing = set(p.lower() for p in st.session_state.preferences)
-            for p in new_prefs:
-                if p.lower() not in existing:
-                    st.session_state.preferences.append(p)
-                    existing.add(p.lower())
-                    db_save_preference(username, p)
+        new_prefs = result.get("new_preferences", {})
+        if new_prefs and isinstance(new_prefs, dict):
+            st.session_state.preferences.update(new_prefs)
+            save_dict = st.session_state.preferences.copy()
+            import time
+            save_dict["_ts"] = time.time()
+            db_save_preference(username, json.dumps(save_dict))
 
         # Only update itinerary/map if an itinerary agent ran
         if active_agent in ITINERARY_AGENTS:

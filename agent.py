@@ -26,9 +26,9 @@ class AgentState(TypedDict):
     user_message: str
     forced_agent: str           # set from @ mention, bypasses supervisor
     active_agent: str           # resolved agent
-    preferences: List[str]
+    preferences: dict
     existing_itinerary: Optional[dict]
-    new_preferences: List[str]
+    new_preferences: dict
     itinerary_result: Optional[dict]
     chat_reply: str
     error: Optional[str]
@@ -40,16 +40,14 @@ class AgentState(TypedDict):
 # AGENT REGISTRY  (imported by app.py for UI)
 # ──────────────────────────────────────────────────────────────
 AGENT_REGISTRY = {
-    "planner": {"icon": "🗺️", "label": "Planner", "desc": "Create a full multi-day trip itinerary"},
-    "modify":  {"icon": "✏️", "label": "Modify",  "desc": "Edit or update your current itinerary"},
-    "budget":  {"icon": "💰", "label": "Budget",  "desc": "Get a detailed cost breakdown for any trip"},
-    "foodie":  {"icon": "🍜", "label": "Foodie",  "desc": "Local cuisine, must-try dishes & restaurants"},
-    "hotels":  {"icon": "🏨", "label": "Hotels",  "desc": "Accommodation picks by style and budget"},
-    "tips":    {"icon": "💡", "label": "Tips",    "desc": "Visa, safety, weather & local customs"},
+    "operations_lead": {"icon": "🏗️", "label": "Operations Lead", "desc": "Execution timeline & volunteer roles"},
+    "budget_assessor": {"icon": "💰", "label": "Budget Assessor", "desc": "Analyze campaign goals against budget constraints"},
+    "pr_and_outreach": {"icon": "📢", "label": "PR & Outreach", "desc": "Draft social media, WhatsApp texts, & email templates"},
+    "risk_mitigator":  {"icon": "🛡️", "label": "Risk Mitigator", "desc": "Identify points of failure & provide backup plans"},
 }
 
-# Only these agents can write to the itinerary/map
-ITINERARY_AGENTS = {"planner", "modify"}
+# Only these agents run through the preference extractor before execution
+ITINERARY_AGENTS = {"operations_lead", "budget_assessor", "pr_and_outreach", "risk_mitigator"}
 
 
 # ──────────────────────────────────────────────────────────────
@@ -219,18 +217,14 @@ def supervisor_node(state: AgentState) -> dict:
         return {"active_agent": state["forced_agent"]}
 
     llm = _get_llm(temperature=0.0)
-    has_itinerary = state["existing_itinerary"] is not None
     system = (
-        "You are a routing supervisor for Safarnama, an AI travel assistant for Indian travellers. "
+        "You are a routing supervisor for the NayePankh Campaign Planner. "
         "Classify the user message into EXACTLY one of these agent names:\n"
-        "- 'planner' : user wants to CREATE a new travel itinerary or plan a trip\n"
-        "- 'modify'  : user wants to CHANGE an existing itinerary (only if they have one)\n"
-        "- 'budget'  : user asks about trip costs, expenses, or budget\n"
-        "- 'foodie'  : user asks about food, restaurants, or cuisine\n"
-        "- 'hotels'  : user asks about hotels or accommodation\n"
-        "- 'tips'    : user asks about visa, safety, weather, customs, or best time to visit\n"
-        "- 'chat'    : general conversation, greetings, or anything else\n\n"
-        f"User has an active itinerary: {'Yes' if has_itinerary else 'No'}\n\n"
+        "- 'operations_lead' : If the user asks about timelines or how to execute.\n"
+        "- 'budget_assessor' : If the user asks about money or expenses.\n"
+        "- 'pr_and_outreach' : If the user asks about marketing, messages, or permissions.\n"
+        "- 'risk_mitigator'  : If the user asks 'what could go wrong?' or about risks.\n"
+        "- 'chat'            : General conversation or if the routing should FINISH without an expert.\n\n"
         "Reply with ONLY the agent name, nothing else."
     )
     response = llm.invoke([
@@ -249,263 +243,96 @@ def supervisor_node(state: AgentState) -> dict:
 def preference_extractor_node(state: AgentState) -> dict:
     llm = _get_llm(temperature=0.0)
     system = (
-        "Extract travel preferences from the user message "
-        "(budget level, food, activities, accommodation style, pace, etc.).\n"
-        'Return ONLY: {"preferences": ["pref1"]} or {"preferences": []}'
+        "You are an AI coordinator for the NayePankh Foundation volunteer onboarding system.\n"
+        "Analyze the user message and extract NGO campaign logistics data.\n"
+        "The schema you must extract properties for:\n"
+        "- campaign_domain (e.g., Education, Health, Awareness, Relief)\n"
+        "- target_scale (e.g., 500 people, 100 students)\n"
+        "- budget_constraint (e.g., High, Low, Exact INR amount)\n"
+        "- estimated_timeline (e.g., 4 weeks, urgent)\n"
+        "- volunteers_required (e.g., integers or estimates)\n\n"
+        "Current extracted details:\n"
+        f"{json.dumps(state.get('preferences', {}))}\n\n"
+        "Return ONLY a valid JSON object representing the UPDATED or NEW fields based on the user's latest message.\n"
+        "Only include fields from the schema that have been mentioned or updated. Do not output any other text or markdown."
     )
+    history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in state.get("chat_history", [])[-4:]
+    ]
     response = llm.invoke([
         {"role": "system", "content": system},
+        *history,
         {"role": "user", "content": state["user_message"]},
     ])
     data = extract_json(response.content)
-    prefs = [p for p in (data or {}).get("preferences", []) if isinstance(p, str) and p.strip()]
-    return {"new_preferences": prefs}
+    if isinstance(data, dict):
+        return {"new_preferences": data}
+    return {"new_preferences": {}}
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 3 – PLANNER AGENT (RAG-Enhanced)
+# NEW NGO AGENT NODES
 # ══════════════════════════════════════════════════════════════
-def _itinerary_system_prompt(preferences: list, rag_context: str = "") -> str:
-    pref_block = ""
-    if preferences:
-        pref_block = "\n\nUser preferences – incorporate naturally:\n- " + "\n- ".join(preferences)
-    return (
-        "You are Safarnama, an expert AI travel planner serving Indian travellers.\n"
-        "Respond with ONLY a valid JSON object – no extra text, no markdown fences.\n\n"
-        "CRITICAL: Provide accurate latitude and longitude for every location. "
-        "Use REAL coordinates (e.g. Taj Mahal: lat 27.1751, lon 78.0421).\n\n"
-        "IMPORTANT: All cost estimates must be in Indian Rupees (₹). "
-        "Use Indian number formatting (e.g. ₹500, ₹1,500, ₹10,000). "
-        "Suggest Indian transport options (auto-rickshaw, local bus, metro, train). "
-        "Include popular Indian destinations, dhabas, local eateries, and cultural sites.\n\n"
-        'Schema: {"itinerary": [{"day_number": 1, "title": "...", "activities": ['
-        '{"time": "09:00 AM", "location_name": "Place, City", '
-        '"latitude": 0.0, "longitude": 0.0, '
-        '"description": "...", "cost_estimate": "₹100–₹500"}]}]}'
-        + pref_block
-        + rag_context
+
+def operations_lead_node(state: AgentState) -> dict:
+    llm = _get_llm(temperature=0.4)
+    prefs_str = json.dumps(state.get("preferences", {}), indent=2)
+    system = (
+        "You are the Project Manager for NayePankh Foundation. "
+        "Your job is to take the campaign idea and the Live Campaign Brief data, and output a strict, week-by-week execution timeline. "
+        "Define exact volunteer roles (e.g., 5 for sorting, 2 for transport).\n\n"
+        f"Live Campaign Brief:\n{prefs_str}"
     )
+    history = [{"role": m["role"], "content": m["content"]} for m in state.get("chat_history", [])]
+    response = llm.invoke([{"role": "system", "content": system}, *history, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
 
+def budget_assessor_node(state: AgentState) -> dict:
+    llm = _get_llm(temperature=0.4)
+    prefs_str = json.dumps(state.get("preferences", {}), indent=2)
+    system = (
+        "You are the Finance Head. Analyze the campaign goals against the budget constraint. "
+        "Allocate funds strictly across transport, logistics, and marketing. "
+        "If the budget is mathematically impossible, flag it immediately and suggest sponsorship strategies.\n\n"
+        f"Live Campaign Brief:\n{prefs_str}"
+    )
+    history = [{"role": m["role"], "content": m["content"]} for m in state.get("chat_history", [])]
+    response = llm.invoke([{"role": "system", "content": system}, *history, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
 
-def planner_node(state: AgentState) -> dict:
-    all_prefs = list(state["preferences"])
-    seen = {p.lower() for p in all_prefs}
-    for p in state.get("new_preferences", []):
-        if p.lower() not in seen:
-            all_prefs.append(p)
-            seen.add(p.lower())
-
-    # ── RAG: Retrieve relevant destinations ──
-    rag_docs = _retrieve_destinations(state["user_message"], top_k=8)
-    rag_context = _format_destination_context(rag_docs)
-
-    history = [
-        {"role": m["role"], "content": m["content"]}
-        for m in state.get("chat_history", [])
-    ]
-    messages = [
-        {"role": "system", "content": _itinerary_system_prompt(all_prefs, rag_context)},
-        *history,
-        {"role": "user", "content": state["user_message"]},
-    ]
-
+def pr_and_outreach_node(state: AgentState) -> dict:
     llm = _get_llm(temperature=0.5)
-    response = llm.invoke(messages)
-    result = extract_json(response.content)
-    if result and "itinerary" in result:
-        return {
-            "itinerary_result": result,
-            "chat_reply": (
-                "Here's your personalised itinerary! 🎒 "
-                "Check the **Itinerary** and **Map** tabs above. "
-                "Feel free to ask me to tweak anything."
-            ),
-            "rag_context_docs": rag_docs,
-        }
-    return {
-        "itinerary_result": None,
-        "chat_reply": "I couldn't generate an itinerary. Could you rephrase with a destination and number of days?",
-        "rag_context_docs": rag_docs,
-    }
-
-
-# ══════════════════════════════════════════════════════════════
-# NODE 4 – MODIFIER AGENT
-# ══════════════════════════════════════════════════════════════
-def modifier_node(state: AgentState) -> dict:
-    if not state["existing_itinerary"]:
-        return {
-            "itinerary_result": None,
-            "chat_reply": "I don't have an active itinerary to modify yet. Use **@planner** to create one first!",
-        }
-    all_prefs = list(state["preferences"])
-    seen = {p.lower() for p in all_prefs}
-    for p in state.get("new_preferences", []):
-        if p.lower() not in seen:
-            all_prefs.append(p)
-    pref_note = ("\n\nPreferences: " + ", ".join(all_prefs)) if all_prefs else ""
-    user_msg = (
-        f"Current itinerary:\n{json.dumps(state['existing_itinerary'], indent=2)}\n\n"
-        f"Requested change: {state['user_message']}{pref_note}"
-    )
+    prefs_str = json.dumps(state.get("preferences", {}), indent=2)
     system = (
-        "You are Safarnama, an expert travel planner serving Indian travellers.\n"
-        "Apply ONLY the requested changes to the itinerary. Keep everything else identical.\n"
-        "CRITICAL: Every activity MUST include accurate 'latitude' and 'longitude'.\n"
-        "All cost estimates must be in Indian Rupees (₹) with Indian number formatting.\n"
-        "Return ONLY the complete updated JSON (same schema) – no extra text, no markdown fences."
+        "You are the Communications Head. Draft social media captions, WhatsApp forward texts to recruit college volunteers, and formal email templates for securing local permissions.\n\n"
+        f"Live Campaign Brief:\n{prefs_str}"
     )
-    llm = _get_llm(temperature=0.3)
-    history = [
-        {"role": m["role"], "content": m["content"]}
-        for m in state.get("chat_history", [])
-    ]
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        *history,
-        {"role": "user", "content": user_msg},
-    ])
-    result = extract_json(response.content)
-    if result and "itinerary" in result:
-        return {
-            "itinerary_result": result,
-            "chat_reply": "Done! ✏️ Your itinerary has been updated. Check the tabs above. You can undo from the sidebar.",
-        }
-    return {
-        "itinerary_result": None,
-        "chat_reply": "I had trouble updating the itinerary. Could you rephrase your modification?",
-    }
+    history = [{"role": m["role"], "content": m["content"]} for m in state.get("chat_history", [])]
+    response = llm.invoke([{"role": "system", "content": system}, *history, {"role": "user", "content": state["user_message"]}])
+    return {"chat_reply": response.content}
 
-
-# ══════════════════════════════════════════════════════════════
-# NODE 5 – BUDGET AGENT
-# ══════════════════════════════════════════════════════════════
-def budget_node(state: AgentState) -> dict:
-    system = (
-        "You are Safarnama's Budget Expert serving Indian travellers.\n"
-        "Provide a detailed trip cost breakdown in Indian Rupees (₹) only – never use USD or any foreign currency.\n"
-        "Use Indian number formatting: ₹500, ₹1,500, ₹10,000, ₹1 lakh, ₹2.5 lakh etc.\n"
-        "Use markdown with sections: ✈️ Flights/Trains, 🏨 Accommodation, 🍽️ Food, 🎫 Activities/Entry Fees, 🚌 Local Transport.\n"
-        "Mention Indian-specific options: IRCTC trains, state buses, auto/cab, budget hotels, dharamshalas, Oyo rooms.\n"
-        "Suggest money-saving Indian tips: train travel over flights, local dhabas over restaurants, "
-        "free entry days at monuments (usually Fridays for ASI sites).\n"
-        "End with a total estimated budget range in ₹."
-    )
-    msg = state["user_message"]
-    if state["existing_itinerary"]:
-        days = len(state["existing_itinerary"].get("itinerary", []))
-        msg += f"\n\n(Context: the user has a {days}-day itinerary planned)"
+def risk_mitigator_node(state: AgentState) -> dict:
     llm = _get_llm(temperature=0.4)
-    history = [
-        {"role": m["role"], "content": m["content"]}
-        for m in state.get("chat_history", [])
-    ]
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        *history,
-        {"role": "user", "content": msg},
-    ])
+    prefs_str = json.dumps(state.get("preferences", {}), indent=2)
+    system = (
+        "You are the QA Lead. Analyze the proposed operations timeline and identify 3 critical points of failure (e.g., weather, permit delays, volunteer drop-out). Provide a backup plan for each.\n\n"
+        f"Live Campaign Brief:\n{prefs_str}"
+    )
+    history = [{"role": m["role"], "content": m["content"]} for m in state.get("chat_history", [])]
+    response = llm.invoke([{"role": "system", "content": system}, *history, {"role": "user", "content": state["user_message"]}])
     return {"chat_reply": response.content}
 
 
 # ══════════════════════════════════════════════════════════════
-# NODE 6 – FOODIE AGENT (RAG-Enhanced)
-# ══════════════════════════════════════════════════════════════
-def foodie_node(state: AgentState) -> dict:
-    # ── RAG: Retrieve relevant food data ──
-    rag_docs = _retrieve_local_food(state["user_message"], top_k=8)
-    rag_context = _format_food_context(rag_docs)
-
-    system = (
-        "You are Safarnama's Food & Dining Expert for Indian travellers.\n"
-        "Give vivid, specific food recommendations with a focus on regional Indian cuisine.\n"
-        "Include: must-try local dishes, iconic local restaurants, street food (chaat, stalls), "
-        "dhabas, regional specialities, vegetarian/Jain options (very important for Indian travellers), "
-        "and approximate prices in ₹ (e.g. ₹50 for street food, ₹200–₹500 for a thali).\n"
-        "Mention popular Indian food apps (Zomato, Swiggy) for delivery if relevant.\n"
-        "Use emojis and markdown to make it visually engaging."
-        + rag_context
-    )
-    llm = _get_llm(temperature=0.6)
-    history = [
-        {"role": m["role"], "content": m["content"]}
-        for m in state.get("chat_history", [])
-    ]
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        *history,
-        {"role": "user", "content": state["user_message"]},
-    ])
-    return {"chat_reply": response.content, "rag_context_docs": rag_docs}
-
-
-# ══════════════════════════════════════════════════════════════
-# NODE 7 – HOTELS AGENT
-# ══════════════════════════════════════════════════════════════
-def hotels_node(state: AgentState) -> dict:
-    system = (
-        "You are Safarnama's Accommodation Expert for Indian travellers.\n"
-        "Recommend hotels and stays with prices in Indian Rupees (₹) per night only.\n"
-        "Organise by budget tier: 💎 Luxury (₹5,000+), 🏨 Mid-range (₹1,500–₹5,000), 🎒 Budget (Under ₹1,500).\n"
-        "Include Indian-specific options: Dharamshalas (especially for religious destinations), "
-        "Oyo Rooms, government tourist bungalows (Forest/MTDC/RTDC), homestays, and hostels.\n"
-        "Mention popular Indian booking apps: MakeMyTrip, Goibibo, Agoda.\n"
-        "Include neighbourhood tips and proximity to major attractions. Use markdown formatting."
-    )
-    llm = _get_llm(temperature=0.4)
-    history = [
-        {"role": m["role"], "content": m["content"]}
-        for m in state.get("chat_history", [])
-    ]
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        *history,
-        {"role": "user", "content": state["user_message"]},
-    ])
-    return {"chat_reply": response.content}
-
-
-# ══════════════════════════════════════════════════════════════
-# NODE 8 – TIPS AGENT
-# ══════════════════════════════════════════════════════════════
-def tips_node(state: AgentState) -> dict:
-    system = (
-        "You are Safarnama's Local Expert for Indian travellers.\n"
-        "Provide practical travel tips tailored to Indians travelling within India or abroad.\n"
-        "For domestic India travel, cover:\n"
-        "🌦️ Best time to visit (use Indian seasons: summer/monsoon/winter), "
-        "🔒 Safety tips (especially for solo women travellers), "
-        "🤝 Local customs & dress code (especially for temples/mosques/churches), "
-        "💊 Health tips (water safety, common illnesses), "
-        "📱 Useful apps (IRCTC, Ola/Uber, Google Maps, Zomato, MakeMyTrip, Aarogya Setu), "
-        "💳 Payments (UPI/PhonePe/GPay widely accepted, carry cash for rural areas), "
-        "🗣️ Language tips (Hindi/English vs local language).\n"
-        "For international travel, add visa requirements for Indian passport holders "
-        "and currency exchange tips (mention RBI/forex card/wise card).\n"
-        "Be honest about challenges. Use markdown with clear sections."
-    )
-    llm = _get_llm(temperature=0.4)
-    history = [
-        {"role": m["role"], "content": m["content"]}
-        for m in state.get("chat_history", [])
-    ]
-    response = llm.invoke([
-        {"role": "system", "content": system},
-        *history,
-        {"role": "user", "content": state["user_message"]},
-    ])
-    return {"chat_reply": response.content}
-
-
-# ══════════════════════════════════════════════════════════════
-# NODE 9 – CHAT AGENT
+# NODE 6 – CHAT AGENT
 # ══════════════════════════════════════════════════════════════
 def chat_node(state: AgentState) -> dict:
     system = (
-        "You are Safarnama, a friendly AI travel assistant built for Indian travellers. "
-        "Respond naturally and helpfully to general travel questions and conversation. "
-        "Use Indian context by default: mention Indian destinations, Indian Rupees (₹), "
-        "IRCTC, Indian seasons, and culturally relevant advice. "
+        "You are the NayePankh Foundation AI Assistant. "
+        "Respond naturally and helpfully to general questions, greetings, and conversations. "
+        "Use NGO context by default: explain that NayePankh is a student-led NGO working across India "
+        "on education, youth empowerment, and skill development, offering 1-month remote internships.\n"
         "Keep responses concise and engaging."
     )
     llm = _get_llm(temperature=0.6)
@@ -528,11 +355,11 @@ def route_after_supervisor(state: AgentState) -> str:
     agent = state["active_agent"]
     if agent in ITINERARY_AGENTS:
         return "needs_prefs"
-    return agent  # budget, foodie, hotels, tips, chat
+    return "chat"
 
 
 def route_after_prefs(state: AgentState) -> str:
-    return state["active_agent"]  # "planner" or "modify"
+    return state["active_agent"]  # "onboarder" or "modify"
 
 
 # ══════════════════════════════════════════════════════════════
@@ -542,31 +369,27 @@ graph = StateGraph(AgentState)
 
 graph.add_node("supervisor", supervisor_node)
 graph.add_node("preference_extractor", preference_extractor_node)
-graph.add_node("planner", planner_node)
-graph.add_node("modifier", modifier_node)
-graph.add_node("budget", budget_node)
-graph.add_node("foodie", foodie_node)
-graph.add_node("hotels", hotels_node)
-graph.add_node("tips", tips_node)
+graph.add_node("operations_lead", operations_lead_node)
+graph.add_node("budget_assessor", budget_assessor_node)
+graph.add_node("pr_and_outreach", pr_and_outreach_node)
+graph.add_node("risk_mitigator", risk_mitigator_node)
 graph.add_node("chat", chat_node)
 
 graph.set_entry_point("supervisor")
 
 graph.add_conditional_edges("supervisor", route_after_supervisor, {
     "needs_prefs": "preference_extractor",
-    "budget": "budget",
-    "foodie": "foodie",
-    "hotels": "hotels",
-    "tips": "tips",
     "chat": "chat",
 })
 
 graph.add_conditional_edges("preference_extractor", route_after_prefs, {
-    "planner": "planner",
-    "modify": "modifier",
+    "operations_lead": "operations_lead",
+    "budget_assessor": "budget_assessor",
+    "pr_and_outreach": "pr_and_outreach",
+    "risk_mitigator": "risk_mitigator",
 })
 
-for node_name in ["planner", "modifier", "budget", "foodie", "hotels", "tips", "chat"]:
+for node_name in ["operations_lead", "budget_assessor", "pr_and_outreach", "risk_mitigator", "chat"]:
     graph.add_edge(node_name, END)
 
 travel_agent = graph.compile()
@@ -577,7 +400,7 @@ travel_agent = graph.compile()
 # ══════════════════════════════════════════════════════════════
 def run_agent(
     user_message: str,
-    preferences: list,
+    preferences: dict,
     existing_itinerary: dict | None,
     forced_agent: str = "",
     chat_history: list | None = None,
@@ -593,7 +416,7 @@ def run_agent(
         "active_agent": "",
         "preferences": preferences,
         "existing_itinerary": existing_itinerary,
-        "new_preferences": [],
+        "new_preferences": {},
         "itinerary_result": None,
         "chat_reply": "",
         "error": None,
